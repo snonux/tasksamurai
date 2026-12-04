@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 // TestExtractFileRef verifies that @path/to/file.txt style references are

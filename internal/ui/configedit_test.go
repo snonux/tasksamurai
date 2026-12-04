@@ -9,8 +9,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/snonux/tasksamurai/internal/config"
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 func testJiraSettings(filters ...config.Filter) config.Jira {

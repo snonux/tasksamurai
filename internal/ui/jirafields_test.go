@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 type fieldTestSource struct {

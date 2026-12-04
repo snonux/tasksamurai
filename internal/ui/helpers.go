@@ -10,7 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/google/shlex"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 // taskDateFormat aliases task.DateFormat for use within this package.

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 // Any unexpected API call panics through the nil embedded interface.

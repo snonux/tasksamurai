@@ -106,7 +106,7 @@ filter. This selection lasts for the session and refreshes Jira issues only.
 There are two ways to install the `tasksamurai` command:
 
 ```bash
-go install github.com/snonux/tasksamurai/cmd/tasksamurai@latest
+go install git.buetow.org/tasksamurai/cmd/tasksamurai@latest
 ```
 
 Alternatively, clone this repository and run:

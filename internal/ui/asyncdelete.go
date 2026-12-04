@@ -8,7 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 // deleteSeriesDoneMsg is delivered when an async delete finishes. It carries

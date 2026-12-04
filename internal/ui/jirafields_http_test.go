@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/config"
-	"github.com/snonux/tasksamurai/internal/jira"
+	"git.buetow.org/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/jira"
 )
 
 func TestJiraFieldUIHTTPRoundTrips(t *testing.T) {

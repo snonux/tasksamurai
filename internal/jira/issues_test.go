@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 func TestIssueMapping(t *testing.T) {

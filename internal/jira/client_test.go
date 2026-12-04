@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/config"
 )
 
 const fixtureToken = "test-only-secret=TOKEN-END"

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/snonux/tasksamurai/internal/debug"
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/debug"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 // TestDumpStateWritesModeFlagsAndTaskSummary exercises the debug.DumpStateMsg

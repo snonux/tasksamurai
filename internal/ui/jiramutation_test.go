@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/config"
-	"github.com/snonux/tasksamurai/internal/jira"
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/jira"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 type transitionTestSource struct {

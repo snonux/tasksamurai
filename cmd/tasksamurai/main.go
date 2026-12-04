@@ -7,12 +7,12 @@ import (
 	"os"
 	"runtime"
 
-	"github.com/snonux/tasksamurai/internal"
-	"github.com/snonux/tasksamurai/internal/config"
-	"github.com/snonux/tasksamurai/internal/debug"
-	"github.com/snonux/tasksamurai/internal/jira"
-	"github.com/snonux/tasksamurai/internal/task"
-	"github.com/snonux/tasksamurai/internal/ui"
+	"git.buetow.org/tasksamurai/internal"
+	"git.buetow.org/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/debug"
+	"git.buetow.org/tasksamurai/internal/jira"
+	"git.buetow.org/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/ui"
 
 	tea "charm.land/bubbletea/v2"
 )

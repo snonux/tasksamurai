@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 type integrationFixture struct{ project, key string }

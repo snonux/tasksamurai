@@ -20,11 +20,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/snonux/tasksamurai/internal"
-	atable "github.com/snonux/tasksamurai/internal/atable"
-	"github.com/snonux/tasksamurai/internal/debug"
-	"github.com/snonux/tasksamurai/internal/task"
-	uihelp "github.com/snonux/tasksamurai/internal/ui/help"
+	"git.buetow.org/tasksamurai/internal"
+	atable "git.buetow.org/tasksamurai/internal/atable"
+	"git.buetow.org/tasksamurai/internal/debug"
+	"git.buetow.org/tasksamurai/internal/task"
+	uihelp "git.buetow.org/tasksamurai/internal/ui/help"
 )
 
 var priorityOptions = []string{"H", "M", "L", ""}

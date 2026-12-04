@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"git.buetow.org/tasksamurai/internal/jira"
+	"git.buetow.org/tasksamurai/internal/task"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/snonux/tasksamurai/internal/jira"
-	"github.com/snonux/tasksamurai/internal/task"
 )
 
 type typingJiraSource struct {

@@ -12,7 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/snonux/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/config"
 )
 
 // configReloadTimeout bounds the reload callback: it rereads the TOML file and,

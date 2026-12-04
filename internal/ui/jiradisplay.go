@@ -1,6 +1,6 @@
 package ui
 
-import "github.com/snonux/tasksamurai/internal/task"
+import "git.buetow.org/tasksamurai/internal/task"
 
 // taskDisplayProject uses the shared project column for Jira workflow status.
 func taskDisplayProject(t task.Task) string {

@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/config"
 )
 
 const maxResponseBytes = 4 << 20

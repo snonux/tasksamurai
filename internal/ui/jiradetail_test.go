@@ -8,10 +8,10 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"git.buetow.org/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/jira"
+	"git.buetow.org/tasksamurai/internal/task"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/snonux/tasksamurai/internal/config"
-	"github.com/snonux/tasksamurai/internal/jira"
-	"github.com/snonux/tasksamurai/internal/task"
 )
 
 func newJiraDetailFixture(t *testing.T) (Model, *fakeJiraSource) {

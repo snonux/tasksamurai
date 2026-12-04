@@ -8,8 +8,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/snonux/tasksamurai/internal"
-	"github.com/snonux/tasksamurai/internal/debug"
+	"git.buetow.org/tasksamurai/internal"
+	"git.buetow.org/tasksamurai/internal/debug"
 )
 
 // dumpState handles debug.DumpStateMsg by writing a snapshot of the model's

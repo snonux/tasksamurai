@@ -1,4 +1,4 @@
-module github.com/snonux/tasksamurai
+module git.buetow.org/tasksamurai
 
 go 1.24.2
 

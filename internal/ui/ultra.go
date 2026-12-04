@@ -9,9 +9,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/snonux/tasksamurai/internal"
-	"github.com/snonux/tasksamurai/internal/task"
-	uihelp "github.com/snonux/tasksamurai/internal/ui/help"
+	"git.buetow.org/tasksamurai/internal"
+	"git.buetow.org/tasksamurai/internal/task"
+	uihelp "git.buetow.org/tasksamurai/internal/ui/help"
 )
 
 func (m *Model) renderUltraModus() string {

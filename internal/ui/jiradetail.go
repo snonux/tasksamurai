@@ -7,8 +7,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/snonux/tasksamurai/internal/jira"
-	"github.com/snonux/tasksamurai/internal/task"
+	"git.buetow.org/tasksamurai/internal/jira"
+	"git.buetow.org/tasksamurai/internal/task"
 )
 
 type jiraDetailDoneMsg struct {

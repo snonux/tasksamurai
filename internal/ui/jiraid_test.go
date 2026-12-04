@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"git.buetow.org/tasksamurai/internal/task"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/snonux/tasksamurai/internal/task"
 )
 
 func TestExternalIDRendering(t *testing.T) {

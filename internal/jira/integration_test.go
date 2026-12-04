@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snonux/tasksamurai/internal/config"
+	"git.buetow.org/tasksamurai/internal/config"
 )
 
 // requireIntegration gates all live checks even with the build tag enabled.
