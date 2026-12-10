@@ -15,98 +15,128 @@ import (
 // whole series (Taskwarrior's on-disk DB must never see concurrent writers).
 type mutateOp func(ctx context.Context, tw task.Taskwarrior) error
 
-// mutateMeta carries follow-up UI work for handleMutateReloadDone after an
-// async mutate+reload finishes. It is a value snapshot: no *Model references.
+// mutateMeta describes one mutation job: which task it changes, how to show
+// the change on screen before Taskwarrior confirms it, and the follow-up work
+// for handleMutateDone. It is a value snapshot: no *Model references.
 type mutateMeta struct {
-	// blinkID starts a table-row blink after the reload (0 = none).
+	// addr is the CLI address of the changed task (taskAddress: the UUID
+	// whenever the task has one). It keys the pending marker and the blink,
+	// which must survive the ID renumbering caused by earlier queued jobs.
+	addr string
+	// patch applies the change to the in-memory task so the row updates at
+	// once (nil = nothing to show before the confirming reload).
+	patch func(*task.Task)
+	// blinkID starts a table-row blink when the change is shown (0 = none).
+	// It is only the fallback target for tasks without a UUID; with addr set
+	// the blink follows the task itself.
 	blinkID int
 	// detailBlink/detailField start a detail-view field blink instead.
 	detailBlink bool
 	detailField int
-	// detailBlinkIfRecur decides the blink target in the DoneMsg, after the
-	// reload: blink the detail recurrence field while the task still has a
-	// Recur value, otherwise fall back to a row blink on blinkID.
+	// detailBlinkIfRecur blinks the detail recurrence field while the task
+	// still has a Recur value after the patch, otherwise falls back to a row
+	// blink on blinkID.
 	detailBlinkIfRecur bool
 	// undo is pushed onto the undo stack only after the mutations succeeded.
 	undo *undoAction
-	// selectNewTask/oldIDs locate the row created by an add-task commit.
+	// selectNewTask selects the row created by an add-task commit once the
+	// confirming reload has delivered it.
 	selectNewTask bool
-	oldIDs        map[int]struct{}
 	// restoreInput re-opens the edit mode with the typed value when the
 	// mutations failed, so the user does not lose their text. It runs in
 	// Update (never inside the Cmd).
 	restoreInput func(*Model)
 }
 
-// mutateReloadDoneMsg reports the result of a mutate+reload Cmd. mutateErr
-// means no mutation was applied; reloadErr means mutations applied but the
-// export failed (the UI keeps its previous list in that case).
-type mutateReloadDoneMsg struct {
-	gen       int
-	data      reloadData
-	mutateErr error
-	reloadErr error
-	meta      mutateMeta
+// mutateDoneMsg reports the result of a mutation Cmd. err means the series
+// stopped at a failing op; earlier ops of the same series may have applied.
+type mutateDoneMsg struct {
+	gen  int
+	err  error
+	meta mutateMeta
 }
 
-// mutateReloadCmd runs ops sequentially and then re-exports. It must not
-// close over *Model.
-func mutateReloadCmd(parent context.Context, tw task.Taskwarrior, snap reloadSnapshot, gen int, meta mutateMeta, ops []mutateOp) tea.Cmd {
+// mutateCmd runs ops sequentially. It does not export: the reload that
+// confirms the change is owed to the queue as a whole and runs once after the
+// last queued writer (see wantReload). It must not close over *Model.
+func mutateCmd(parent context.Context, tw task.Taskwarrior, gen int, meta mutateMeta, ops []mutateOp) tea.Cmd {
 	return func() tea.Msg {
-		msg := mutateReloadDoneMsg{gen: gen, meta: meta}
-		// All mutations share one taskOperationTimeout budget; the export gets
-		// its own. A single budget keeps multi-op series (e.g. tag-to-project)
-		// strictly sequential while leaving the generous 30s overall cap —
-		// only the export is separated so a slow series cannot starve the
-		// reload that reports its result.
-		opCtx, cancel := context.WithTimeout(parent, taskOperationTimeout)
+		msg := mutateDoneMsg{gen: gen, meta: meta}
 		for _, op := range ops {
-			if err := op(opCtx, tw); err != nil {
-				cancel()
-				msg.mutateErr = err
+			// Each op gets its own taskOperationTimeout: a series such as
+			// tag-to-project must not fail its second step only because the
+			// first one was slow.
+			if err := runMutateOp(parent, tw, op); err != nil {
+				msg.err = err
 				return msg
 			}
 		}
-		cancel()
-		exportCtx, cancelExport := context.WithTimeout(parent, taskOperationTimeout)
-		defer cancelExport()
-		data, err := exportReloadData(exportCtx, tw, snap)
-		if err != nil {
-			msg.reloadErr = fmt.Errorf("reloading tasks: %w", err)
-			return msg
-		}
-		msg.data = data
 		return msg
 	}
 }
 
-// scheduleMutateReload arms a mutating flight that runs ops sequentially and
-// re-exports. Returns nil (with a Busy status) when another flight is active.
-func (m *Model) scheduleMutateReload(label string, meta mutateMeta, ops ...mutateOp) tea.Cmd {
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return nil
-	}
-	if !m.beginTaskFlight(taskFlightMutating, label) {
-		m.statusMsg = "Busy: could not start " + label
-		return nil
-	}
-	m.initTaskContext()
-	gen := m.taskOpGen
-	tw := m.taskwarriorClient()
-	snap := m.captureReloadSnapshot()
-	return mutateReloadCmd(m.taskContext, tw, snap, gen, meta, ops)
+func runMutateOp(parent context.Context, tw task.Taskwarrior, op mutateOp) error {
+	ctx, cancel := context.WithTimeout(parent, taskOperationTimeout)
+	defer cancel()
+	return op(ctx, tw)
 }
 
-// busyCommitErr is the error text-input commits return while a flight is
-// active. It keeps the input mode open (handleTextInput exits the mode only
-// on success) and surfaces the busy state in the status line.
-func (m *Model) busyCommitErr() error {
-	label := m.taskFlightLabel
-	if label == "" {
-		label = m.taskFlight.String()
+// scheduleMutateReload submits a mutation job. The change is shown at once
+// (optimistic patch, pending marker, blink); the ops run when the writer gate
+// is free and one export confirms the result after the queue has drained. It
+// returns nil with a status message only when the queue is full.
+func (m *Model) scheduleMutateReload(label string, meta mutateMeta, ops ...mutateOp) tea.Cmd {
+	cmd, _ := m.submitMutation(label, meta, ops...)
+	return cmd
+}
+
+// submitMutation is scheduleMutateReload for callers that must know whether
+// the job was accepted.
+func (m *Model) submitMutation(label string, meta mutateMeta, ops ...mutateOp) (tea.Cmd, bool) {
+	uuid := m.uuidForAddress(meta.addr)
+	job := taskJob{
+		label: label,
+		uuid:  uuid,
+		kind:  taskFlightMutating,
+		start: func(mm *Model, gen int) tea.Cmd {
+			return mutateCmd(mm.taskContext, mm.taskwarriorClient(), gen, meta, ops)
+		},
 	}
-	return fmt.Errorf("Busy: %s", label)
+	if meta.patch != nil && uuid != "" {
+		job.patch = func(mm *Model) { mm.applyLocalPatch(uuid, meta.patch) }
+	}
+	if meta.selectNewTask {
+		m.rememberTasksBeforeAdd()
+	}
+	cmd, ok := m.submitTaskJob(job)
+	if !ok {
+		if meta.restoreInput != nil {
+			meta.restoreInput(m)
+		}
+		return nil, false
+	}
+	return tea.Batch(cmd, m.blinkForMutation(meta, uuid)), true
+}
+
+// blinkForMutation starts the visual confirmation for a just-submitted
+// mutation: a detail-field blink in the detail view, otherwise a row blink.
+func (m *Model) blinkForMutation(meta mutateMeta, uuid string) tea.Cmd {
+	if meta.detailBlink {
+		return m.startDetailBlink(meta.detailField)
+	}
+	if meta.detailBlinkIfRecur {
+		if t := m.currentDetailTask(); t != nil && t.Recur != "" {
+			return m.startDetailBlink(fieldRecur)
+		}
+	}
+	if meta.blinkID == 0 {
+		return nil
+	}
+	id := meta.blinkID
+	if t := m.taskByUUID(uuid); t != nil {
+		id = t.ID
+	}
+	return m.startBlink(id, false)
 }
 
 // doneOp marks addr done.
@@ -136,72 +166,76 @@ func (m *Model) doneUndoForID(id int) *undoAction {
 	return nil
 }
 
-// handleMutateReloadDone applies a finished mutate+reload pipeline: push the
-// undo entry (mutations succeeded), surface errors, apply the reloaded data,
-// then run the deferred blink / add-task selection.
-func (m *Model) handleMutateReloadDone(msg mutateReloadDoneMsg) (tea.Model, tea.Cmd) {
+// handleMutateDone applies a finished mutation job: push the undo entry on
+// success, or surface the error and give the typed value back. The row itself
+// was already updated when the job was submitted; the export owed to the
+// queue confirms it (or, after a failure, puts the real state back).
+func (m *Model) handleMutateDone(msg mutateDoneMsg) (tea.Model, tea.Cmd) {
 	if !m.matchesTaskOpGen(msg.gen) || m.taskFlight != taskFlightMutating {
 		return m, nil
 	}
 	label := m.taskFlightLabel
 	m.endTaskFlight()
-	// Drop the in-flight label so it does not linger after success.
-	if msg.mutateErr == nil && msg.reloadErr == nil && m.statusMsg == label {
-		m.statusMsg = ""
-	}
-	if msg.mutateErr != nil {
-		// Undo stack is untouched on mutate failure; re-open the edit mode
-		// with the typed value so nothing the user entered is lost.
-		if msg.meta.restoreInput != nil {
+	m.finishTaskJob(msg.err)
+	if msg.err != nil {
+		// Undo stack is untouched on failure. Re-open the edit mode with the
+		// typed value so nothing the user entered is lost, unless they have
+		// moved on to another input in the meantime: that one must not be
+		// replaced under their hands.
+		if msg.meta.restoreInput != nil && !m.anyInputActive() {
 			msg.meta.restoreInput(m)
 		}
-		m.showErrorTimed(msg.mutateErr)
+		// Not timed: the screen already showed this change as made, so the
+		// failure must stay visible until the user has seen it.
+		m.showError(msg.err)
 		return m, nil
+	}
+	// Drop the in-flight label so it does not linger after success.
+	if m.statusMsg == label {
+		m.statusMsg = ""
 	}
 	if msg.meta.undo != nil {
 		m.pushUndoAction(msg.meta.undo.label, msg.meta.undo.restores)
 	}
-	if msg.reloadErr != nil {
-		m.showErrorTimed(msg.reloadErr)
-		return m, nil
-	}
-
-	data := msg.data
-	m.processTasks(&data)
-	m.renderTasks(data)
-
-	if msg.meta.selectNewTask {
-		return m.selectAddedTask(msg.meta)
-	}
-	if msg.meta.detailBlink {
-		return m, m.startDetailBlink(msg.meta.detailField)
-	}
-	if msg.meta.detailBlinkIfRecur {
-		if t := m.currentDetailTask(); t != nil && t.Recur != "" {
-			return m, m.startDetailBlink(fieldRecur)
-		}
-	}
-	if msg.meta.blinkID != 0 {
-		return m, m.startBlink(msg.meta.blinkID, false)
-	}
+	m.wantReload(reloadMeta{quiet: true})
 	return m, nil
 }
 
-// selectAddedTask moves the cursor to the freshly added task and blinks it.
-func (m *Model) selectAddedTask(meta mutateMeta) (tea.Model, tea.Cmd) {
-	var newID int
+// rememberTasksBeforeAdd snapshots the known task UUIDs ahead of an add-task
+// commit. Several adds queued in a row share the first snapshot, so the
+// reload after the last one still finds a new row.
+func (m *Model) rememberTasksBeforeAdd() {
+	if m.addedSelect != nil {
+		return
+	}
+	m.addedSelect = make(map[string]struct{}, len(m.tasks))
+	for _, tsk := range m.tasks {
+		m.addedSelect[tsk.UUID] = struct{}{}
+	}
+}
+
+// selectAddedTask moves the cursor to the task added since
+// rememberTasksBeforeAdd and blinks it. It runs after every applied reload
+// and is a no-op unless an add is waiting for its row. UUIDs are compared
+// (not numeric IDs): other queued jobs may have renumbered the list. With
+// several new rows the most recently entered one wins.
+func (m *Model) selectAddedTask() tea.Cmd {
+	if m.addedSelect == nil {
+		return nil
+	}
+	known := m.addedSelect
+	m.addedSelect = nil
 	row := -1
 	for i, tsk := range m.tasks {
-		if _, ok := meta.oldIDs[tsk.ID]; !ok {
-			newID = tsk.ID
+		if _, ok := known[tsk.UUID]; !ok && (row < 0 || tsk.Entry > m.tasks[row].Entry) {
 			row = i
-			break
 		}
 	}
 	m.updateTableHeight()
 	if row < 0 {
-		return m, nil
+		return nil
 	}
+	newID := m.tasks[row].ID
 	prevRow := m.tbl.Cursor()
 	prevCol := m.tbl.ColumnCursor()
 	m.tbl.SetCursor(row)
@@ -212,5 +246,5 @@ func (m *Model) selectAddedTask(meta mutateMeta) (tea.Model, tea.Cmd) {
 		m.selectTaskByID(newID)
 		m.ultraFocusedID = 0
 	}
-	return m, m.startBlink(newID, false)
+	return m.startBlink(newID, false)
 }

@@ -189,14 +189,20 @@ func TestJiraRefreshAndTWMutationCacheRules(t *testing.T) {
 	}
 	m.autoRefresh = true
 	m.autoRefreshGen = 1
-	m.autoRefreshInterval = time.Hour
+	// A tiny interval: the batch also carries the next tick, which the loop
+	// below runs like the two flights.
+	m.autoRefreshInterval = time.Nanosecond
 	_, cmd = m.handleAutoRefresh(autoRefreshMsg{gen: 1})
 	batch, ok := cmd().(tea.BatchMsg)
-	if !ok || len(batch) != 2 {
-		t.Fatal("auto refresh did not schedule independent flights")
+	if !ok || len(batch) != 3 {
+		t.Fatal("auto refresh did not schedule independent flights plus the next tick")
 	}
 	for _, child := range batch {
-		_, _ = m.Update(child())
+		msg := child()
+		if _, tick := msg.(autoRefreshMsg); tick {
+			continue
+		}
+		_, _ = m.Update(msg)
 	}
 	if source.calls.Load() != 3 || rotations.Load() != 1 {
 		t.Fatal("auto refresh missing Jira fetch or unexpectedly rotated token")

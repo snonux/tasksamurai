@@ -115,7 +115,7 @@ func TestDetailBlinkDoesNotStrandRowBlink(t *testing.T) {
 
 	// Drive the shared tick for longer than either animation can last.
 	for i := 0; i < 4*blinkCycles; i++ {
-		mv, cmd := (&m).Update(blinkMsg{})
+		mv, cmd := (&m).Update(blinkMsg{gen: m.blinkGen})
 		m = *mv.(*Model)
 		if m.blinkID != 0 && cmd == nil {
 			t.Fatalf("tick %d ended the blink chain while blinkID=%d is still set", i, m.blinkID)

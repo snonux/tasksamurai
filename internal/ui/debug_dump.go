@@ -65,8 +65,8 @@ func (m *Model) writeModeFlags(w io.Writer) {
 }
 
 // writeTaskFlight dumps the single-flight Taskwarrior gate. A stuck non-idle
-// flight with no Cmd completing looks like a blink wedge (keys rejected as
-// Busy, or auto-refresh skipped) without an obvious mode flag.
+// flight with no Cmd completing shows up as writes that stay queued forever
+// (rows keep their pending marker) and a skipped auto-refresh.
 func (m *Model) writeTaskFlight(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "-- Task flight (single-flight Taskwarrior gate) --")
 	_, _ = fmt.Fprintf(w, "taskFlight=%s taskFlightLabel=%q taskOpGen=%d\n\n", m.taskFlight.String(), m.taskFlightLabel, m.taskOpGen)

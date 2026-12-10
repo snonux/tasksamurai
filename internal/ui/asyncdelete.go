@@ -15,6 +15,8 @@ import (
 // no reloaded export: deletes only flip the touched tasks to status:deleted,
 // and every view is already filtered to status:pending, so Update patches the
 // list locally (applyLocalDelete) instead of re-exporting the whole database.
+// The pressed row is already gone by then (scheduleDeleteSeries removes it at
+// submit time); the DoneMsg removes the rest of a recurring series.
 type deleteSeriesDoneMsg struct {
 	gen       int
 	count     int
@@ -94,48 +96,50 @@ func undoActionCmd(quitCtx context.Context, tw task.Taskwarrior, action undoActi
 	}
 }
 
-// scheduleDeleteSeries arms a mutating flight and returns a delete-only Cmd.
+// scheduleDeleteSeries submits the delete of tsk as a writer job. The row
+// disappears at once; the rest of a recurring series follows when the job
+// reports which tasks it deleted.
 func (m *Model) scheduleDeleteSeries(tsk task.Task) tea.Cmd {
 	if m.blockJiraAddress(tsk.UUID, "D") {
 		return nil
 	}
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return nil
-	}
-	if !m.beginTaskFlight(taskFlightMutating, "Deleting…") {
-		m.statusMsg = "Busy: could not start delete"
-		return nil
-	}
-	m.initTaskContext()
-	gen := m.taskOpGen
-	tw := m.taskwarriorClient()
-	return deleteSeriesCmd(m.taskContext, tw, tsk, gen)
+	uuid := tsk.UUID
+	cmd, _ := m.submitTaskJob(taskJob{
+		label: "Deleting…",
+		uuid:  uuid,
+		kind:  taskFlightMutating,
+		patch: func(mm *Model) { mm.applyLocalDelete([]undoRestore{{uuid: uuid}}) },
+		start: func(mm *Model, gen int) tea.Cmd {
+			return deleteSeriesCmd(mm.taskContext, mm.taskwarriorClient(), tsk, gen)
+		},
+	})
+	return cmd
 }
 
-// scheduleUndoAction arms a mutating flight for the top undo entry without
-// popping the stack until a successful DoneMsg.
+// scheduleUndoAction submits an undo of the top undo entry as a writer job.
+// The entry is read when the job starts, not when U is pressed: jobs ahead of
+// it in the queue push their own entries when they finish, and each queued U
+// must undo the entry that is on top by then. The stack is only popped by a
+// successful DoneMsg.
 func (m *Model) scheduleUndoAction() tea.Cmd {
 	if m.blockJiraAction("U") {
 		return nil
 	}
-	if len(m.undoStack) == 0 {
+	if len(m.undoStack) == 0 && m.unwrittenChanges() == 0 {
 		return nil
 	}
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return nil
-	}
-	action := copyUndoAction(m.undoStack[len(m.undoStack)-1])
-	if !m.beginTaskFlight(taskFlightMutating, "Undoing…") {
-		m.statusMsg = "Busy: could not start undo"
-		return nil
-	}
-	m.initTaskContext()
-	gen := m.taskOpGen
-	tw := m.taskwarriorClient()
-	snap := m.captureReloadSnapshot()
-	return undoActionCmd(m.taskContext, tw, action, snap, gen)
+	cmd, _ := m.submitTaskJob(taskJob{
+		label: "Undoing…",
+		kind:  taskFlightMutating,
+		start: func(mm *Model, gen int) tea.Cmd {
+			if len(mm.undoStack) == 0 {
+				return nil
+			}
+			action := copyUndoAction(mm.undoStack[len(mm.undoStack)-1])
+			return undoActionCmd(mm.taskContext, mm.taskwarriorClient(), action, mm.captureReloadSnapshot(), gen)
+		},
+	})
+	return cmd
 }
 
 func (m *Model) handleDeleteSeriesDone(msg deleteSeriesDoneMsg) (tea.Model, tea.Cmd) {
@@ -143,6 +147,8 @@ func (m *Model) handleDeleteSeriesDone(msg deleteSeriesDoneMsg) (tea.Model, tea.
 		return m, nil
 	}
 	m.endTaskFlight()
+	// A failed delete requests the reload that puts the row back.
+	m.finishTaskJob(msg.err)
 	if msg.err != nil {
 		// Mutate failure leaves the undo stack unchanged.
 		m.showError(msg.err)
@@ -171,10 +177,7 @@ func (m *Model) applyLocalDelete(restores []undoRestore) {
 	for _, r := range restores {
 		deleted[strings.TrimSpace(r.uuid)] = struct{}{}
 	}
-	baseTasks := m.tasks
-	if m.jira.source != nil {
-		baseTasks = m.twTasks
-	}
+	baseTasks := m.localBaseTasks()
 	remaining := make([]task.Task, 0, len(baseTasks))
 	for _, tsk := range baseTasks {
 		if _, gone := deleted[strings.TrimSpace(tsk.UUID)]; gone {
@@ -182,14 +185,11 @@ func (m *Model) applyLocalDelete(restores []undoRestore) {
 		}
 		remaining = append(remaining, tsk)
 	}
-	// Ultra membership is captured against the pre-removal list: when an
-	// ultra search regex is active, processTasks recomputes the indexes from
-	// it; otherwise rebuildUltraFiltered maps the captured IDs back to
-	// indexes and silently drops removed ones.
-	ids := m.ultraFilteredTaskIDs()
-	data := reloadData{tasks: remaining, ultraFilterIDs: ids}
-	m.processTasks(&data)
-	m.renderTasks(data)
+	if len(remaining) == len(baseTasks) {
+		// Nothing left to remove (the optimistic removal covered it).
+		return
+	}
+	m.applyLocalTasks(remaining)
 }
 
 func (m *Model) handleUndoActionDone(msg undoActionDoneMsg) (tea.Model, tea.Cmd) {
@@ -197,11 +197,20 @@ func (m *Model) handleUndoActionDone(msg undoActionDoneMsg) (tea.Model, tea.Cmd)
 		return m, nil
 	}
 	m.endTaskFlight()
+	m.finishTaskJob(msg.err)
 	if msg.applied && len(m.undoStack) > 0 {
 		m.undoStack = m.undoStack[:len(m.undoStack)-1]
 	}
 	if msg.err != nil {
 		m.showError(msg.err)
+		return m, nil
+	}
+	if len(m.jobs) > 0 {
+		// More writes were submitted after the undo. Its export predates
+		// them, so applying it would briefly take their changes off the
+		// screen; the reload owed after the last job shows everything.
+		m.wantReload(reloadMeta{quiet: true})
+		m.statusMsg = undoStatus(msg.action)
 		return m, nil
 	}
 	data := msg.data

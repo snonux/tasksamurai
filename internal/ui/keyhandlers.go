@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 )
@@ -325,23 +327,19 @@ func (m *Model) handleQuitKey() (tea.Model, tea.Cmd) {
 		m.searchRegex = nil
 		m.searchMatches = nil
 		m.searchIndex = 0
-		// q with an active search clears search (like Esc). Cancel an in-flight
-		// reload so highlights refresh, but leave mutating/shell flights alone
-		// so partial delete/undo can still roll back and DoneMsg can apply.
-		if m.taskFlight == taskFlightReloading {
-			m.recreateTaskContext()
-			m.taskOpGen++
-			m.endTaskFlight()
-			return m, m.scheduleTaskReload("Reloading…", reloadMeta{reason: reloadReasonSearch}, true)
-		}
-		if m.taskFlightBlocks() {
-			return m, nil
-		}
-		return m, m.scheduleTaskReload("Reloading…", reloadMeta{reason: reloadReasonSearch}, true)
+		// q with an active search clears search (like Esc).
+		m.applySearchLocally()
+		return m, nil
 	}
-	m.cancelTaskOperations()
-	m.invalidateTaskFlights()
-	return m, tea.Quit
+	if n := m.unwrittenChanges(); n > 0 && !m.quitWhenDrained {
+		// The screen already shows these changes, but Taskwarrior has not
+		// written them all yet. Quitting now would kill the running write
+		// and drop the queued ones, so finish them first and quit then.
+		m.quitWhenDrained = true
+		m.statusMsg = fmt.Sprintf("Writing %d changes, then quitting… (q again to quit now and lose them)", n)
+		return m, nil
+	}
+	return m, m.quitNow()
 }
 
 func (m *Model) handleEscapeKey() (tea.Model, tea.Cmd) {
@@ -377,7 +375,8 @@ func (m *Model) handleEscapeKey() (tea.Model, tea.Cmd) {
 		m.searchRegex = nil
 		m.searchMatches = nil
 		m.searchIndex = 0
-		return m, m.scheduleTaskReload("Reloading…", reloadMeta{reason: reloadReasonSearch}, true)
+		m.applySearchLocally()
+		return m, nil
 	}
 	return m, nil
 }

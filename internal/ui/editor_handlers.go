@@ -13,6 +13,14 @@ import (
 
 // handleEditDone handles completion of external editor
 func (m *Model) handleEditDone(msg editDoneMsg) (tea.Model, tea.Cmd) {
+	if m.taskFlight == taskFlightEditing {
+		// Release the writer gate the editor held (scheduleTaskEdit).
+		if m.statusMsg == m.taskFlightLabel {
+			m.statusMsg = ""
+		}
+		m.endTaskFlight()
+		m.finishTaskJob(nil)
+	}
 	if msg.err != nil {
 		m.showError(fmt.Errorf("editor: %w", msg.err))
 	}
@@ -21,10 +29,10 @@ func (m *Model) handleEditDone(msg editDoneMsg) (tea.Model, tea.Cmd) {
 	}
 	editID := m.editID
 	m.editID = 0
-	return m, m.scheduleTaskReload("Reloading…", reloadMeta{
+	return m, m.scheduleTaskReload(reloadMeta{
 		reason: reloadReasonEdit,
 		editID: editID,
-	}, true)
+	})
 }
 
 // handleDescEditDone handles the completion of description editing
@@ -58,13 +66,13 @@ func (m *Model) handleDescEditDone(msg descEditDoneMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.jiraFieldCommand(addr, "summary", newDesc)
 		}
-		if m.taskFlightBlocks() {
-			return m, m.showStatusTimed("Busy: description not saved")
-		}
-		// Save as an async gated Cmd (mutate + reload); the detail-view blink
-		// starts from the DoneMsg after the reloaded data is applied.
+		// Save as a queued mutation job; the description is shown and the
+		// detail field blinks at once.
 		return m, m.scheduleMutateReload("Saving description…",
-			mutateMeta{detailBlink: true, detailField: m.detailDescriptionFieldIndex()},
+			mutateMeta{
+				detailBlink: true, detailField: m.detailDescriptionFieldIndex(),
+				addr: addr, patch: func(t *task.Task) { t.Description = newDesc },
+			},
 			func(ctx context.Context, tw task.Taskwarrior) error {
 				return tw.SetDescriptionContext(ctx, addr, newDesc)
 			})

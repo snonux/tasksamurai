@@ -24,16 +24,20 @@ func (f *annotateRecordingTaskwarrior) AnnotateContext(_ context.Context, addr s
 	return f.annotateErr
 }
 
-func TestAnnotateCommitRunsAsyncMutateThenReload(t *testing.T) {
-	fake := &annotateRecordingTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()}}
-	m := newBlinkTestModel(t, fake)
-
+// startAnnotate opens the annotation input for task "one" with value typed.
+func startAnnotate(m *Model, value string) {
 	m.clearEditingModes()
 	m.annotateID = 1
 	m.annotateAddr = "one"
 	m.annotating = true
-	m.annotateInput.SetValue("hello")
+	m.annotateInput.SetValue(value)
 	m.annotateInput.Focus()
+}
+
+func TestAnnotateCommitShowsChangeAtOnceThenWrites(t *testing.T) {
+	fake := &annotateRecordingTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()}}
+	m := newBlinkTestModel(t, fake)
+	startAnnotate(&m, "hello")
 
 	mv, cmd := (&m).handleAnnotationMode(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = *mv.(*Model)
@@ -50,23 +54,37 @@ func TestAnnotateCommitRunsAsyncMutateThenReload(t *testing.T) {
 	if len(fake.annotations) != 0 {
 		t.Fatalf("mutation ran inside Update: %v", fake.annotations)
 	}
-	// Run the async Cmd manually and feed its DoneMsg back: draining would
-	// also run the follow-up blink animation to completion.
-	msg, ok := cmd().(mutateReloadDoneMsg)
-	if !ok {
-		t.Fatalf("annotate commit cmd returned %T", cmd())
+	// The row shows the annotation, marked as not yet written, and blinks,
+	// all before task(1) has been called.
+	one := m.taskByUUID("one")
+	if len(one.Annotations) != 1 || one.Annotations[0].Description != "hello" {
+		t.Fatalf("annotations before write = %#v, want optimistic hello", one.Annotations)
 	}
-	mv, _ = (&m).Update(msg)
+	if !m.isPendingWrite(*one) {
+		t.Fatalf("row not marked pending before the write finished")
+	}
+	if m.blinkID != 1 {
+		t.Fatalf("blinkID = %d at commit, want 1", m.blinkID)
+	}
+
+	mv, next := (&m).Update(cmdMsg[mutateDoneMsg](t, cmd))
 	m = *mv.(*Model)
 
 	if len(fake.annotations) != 1 || fake.annotations[0] != "one hello" {
 		t.Fatalf("annotations = %v, want [one hello]", fake.annotations)
 	}
-	if m.taskFlight != taskFlightIdle {
-		t.Fatalf("taskFlight = %v after DoneMsg, want idle", m.taskFlight)
+	if m.isPendingWrite(*m.taskByUUID("one")) {
+		t.Fatalf("row still marked pending after the write finished")
 	}
-	if m.blinkID != 1 {
-		t.Fatalf("blinkID = %d after annotate DoneMsg, want 1", m.blinkID)
+	// The confirming export starts by itself once the writer is done.
+	if m.taskFlight != taskFlightReloading {
+		t.Fatalf("taskFlight = %v after DoneMsg, want the confirming reload", m.taskFlight)
+	}
+	exportsBefore := len(fake.exportFilters)
+	mv, _ = (&m).Update(cmdMsg[taskReloadDoneMsg](t, next))
+	m = *mv.(*Model)
+	if m.taskFlight != taskFlightIdle || len(fake.exportFilters) != exportsBefore+1 {
+		t.Fatalf("flight = %v exports = %d, want idle after one export", m.taskFlight, len(fake.exportFilters)-exportsBefore)
 	}
 }
 
@@ -76,22 +94,12 @@ func TestMutateFailureReopensEditModeWithTypedValue(t *testing.T) {
 		annotateErr:     errors.New("rejected"),
 	}
 	m := newBlinkTestModel(t, fake)
-
-	m.clearEditingModes()
-	m.annotateID = 1
-	m.annotateAddr = "one"
-	m.annotating = true
-	m.annotateInput.SetValue("hello")
-	m.annotateInput.Focus()
+	startAnnotate(&m, "hello")
 
 	mv, cmd := (&m).handleAnnotationMode(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = *mv.(*Model)
 
-	msg, ok := cmd().(mutateReloadDoneMsg)
-	if !ok {
-		t.Fatalf("annotate commit cmd returned %T", cmd())
-	}
-	mv, _ = (&m).Update(msg)
+	mv, next := (&m).Update(cmdMsg[mutateDoneMsg](t, cmd))
 	m = *mv.(*Model)
 
 	// The mutation failed, so the annotation mode is re-opened with the
@@ -105,84 +113,62 @@ func TestMutateFailureReopensEditModeWithTypedValue(t *testing.T) {
 	if !strings.Contains(m.statusMsg, "rejected") {
 		t.Fatalf("statusMsg = %q, want mutation error", m.statusMsg)
 	}
-	if m.blinkID != 0 {
-		t.Fatalf("blink started for failed mutation: blinkID=%d", m.blinkID)
+	// The optimistic annotation is taken back by the reload the failure
+	// requested.
+	mv, _ = (&m).Update(cmdMsg[taskReloadDoneMsg](t, next))
+	m = *mv.(*Model)
+	if got := m.taskByUUID("one").Annotations; len(got) != 0 {
+		t.Fatalf("annotations after failed write = %#v, want none", got)
 	}
 }
 
-func TestMutateCommitRejectedWhileFlightActive(t *testing.T) {
-	fake := &annotateRecordingTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()}}
-	m := newBlinkTestModel(t, fake)
-
-	// Arm a blocking flight to simulate an in-flight pipeline.
-	if !m.beginTaskFlight(taskFlightReloading, "Reloading…") {
-		t.Fatalf("could not arm the blocking flight")
+func TestMutateFailureKeepsNewerInputOpen(t *testing.T) {
+	fake := &annotateRecordingTaskwarrior{
+		fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()},
+		annotateErr:     errors.New("rejected"),
 	}
-
-	m.clearEditingModes()
-	m.annotateID = 1
-	m.annotateAddr = "one"
-	m.annotating = true
-	m.annotateInput.SetValue("hello")
-	m.annotateInput.Focus()
-
-	mv, _ := (&m).handleAnnotationMode(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m := newBlinkTestModel(t, fake)
+	startAnnotate(&m, "hello")
+	mv, cmd := (&m).handleAnnotationMode(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = *mv.(*Model)
 
-	if !strings.Contains(m.statusMsg, "Busy") {
-		t.Fatalf("statusMsg = %q, want Busy reject", m.statusMsg)
+	// The user has already moved on to typing a new task.
+	m.addingTask = true
+	m.addInput.SetValue("next thing")
+
+	mv, _ = (&m).Update(cmdMsg[mutateDoneMsg](t, cmd))
+	m = *mv.(*Model)
+	if m.annotating || !m.addingTask || m.addInput.Value() != "next thing" {
+		t.Fatalf("failed write replaced the input the user is typing in")
 	}
-	// The input mode stays open so the user does not lose their text.
-	if !m.annotating {
-		t.Fatalf("edit mode was dropped on Busy reject")
-	}
-	if len(fake.annotations) != 0 {
-		t.Fatalf("mutation ran during busy reject: %v", fake.annotations)
+	if !strings.Contains(m.statusMsg, "rejected") {
+		t.Fatalf("statusMsg = %q, want mutation error", m.statusMsg)
 	}
 }
 
-func TestMutateReloadDoneIgnoresStaleMessages(t *testing.T) {
+func TestMutateDoneIgnoresStaleMessages(t *testing.T) {
 	fake := &annotateRecordingTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()}}
 	m := newBlinkTestModel(t, fake)
+	m.beginTaskFlight(taskFlightMutating, "Annotating…")
 
-	stale := mutateReloadDoneMsg{
-		gen:  m.taskOpGen + 7,
-		data: reloadData{tasks: nil},
-	}
-	mv, cmd := (&m).handleMutateReloadDone(stale)
-	m = *mv.(*Model)
-	if cmd != nil {
-		t.Fatalf("stale gen DoneMsg scheduled follow-up work")
-	}
-	if len(m.tasks) != 2 {
-		t.Fatalf("stale DoneMsg replaced the task list: %d tasks", len(m.tasks))
-	}
-
-	// Gen 0 is never live.
-	zero := mutateReloadDoneMsg{gen: 0}
-	mv, cmd2 := (&m).handleMutateReloadDone(zero)
-	m = *mv.(*Model)
-	if cmd2 != nil {
-		t.Fatalf("gen-0 DoneMsg scheduled follow-up work")
-	}
-	if len(m.tasks) != 2 {
-		t.Fatalf("gen-0 DoneMsg replaced the task list")
+	for _, gen := range []int{m.taskOpGen + 7, 0} {
+		mv, cmd := (&m).handleMutateDone(mutateDoneMsg{gen: gen})
+		m = *mv.(*Model)
+		if cmd != nil || m.taskFlight != taskFlightMutating || m.reloadWanted {
+			t.Fatalf("stale DoneMsg (gen %d) was applied", gen)
+		}
 	}
 }
 
-func TestMutateReloadDonePushesUndoOnlyOnSuccess(t *testing.T) {
+func TestMutateDonePushesUndoOnlyOnSuccess(t *testing.T) {
 	fake := &annotateRecordingTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()}}
 	m := newBlinkTestModel(t, fake)
+	undo := &undoAction{label: "done", restores: []undoRestore{{uuid: "one", status: "pending"}}}
 
 	// A mutate failure must leave the undo stack untouched and keep the
 	// flight cleared.
 	m.beginTaskFlight(taskFlightMutating, "Marking done…")
-	failed := mutateReloadDoneMsg{
-		gen:       m.taskOpGen,
-		mutateErr: errors.New("done failed"),
-		meta:      mutateMeta{undo: &undoAction{label: "done", restores: []undoRestore{{uuid: "one", status: "pending"}}}},
-	}
-	mv, _ := (&m).handleMutateReloadDone(failed)
+	mv, _ := (&m).handleMutateDone(mutateDoneMsg{gen: m.taskOpGen, err: errors.New("done failed"), meta: mutateMeta{undo: undo}})
 	m = *mv.(*Model)
 	if len(m.undoStack) != 0 {
 		t.Fatalf("undo pushed after mutate failure: %#v", m.undoStack)
@@ -191,48 +177,45 @@ func TestMutateReloadDonePushesUndoOnlyOnSuccess(t *testing.T) {
 		t.Fatalf("flight not cleared after mutate failure")
 	}
 
-	// On success the undo entry is pushed before the reload result is used.
 	m.beginTaskFlight(taskFlightMutating, "Marking done…")
-	ok := mutateReloadDoneMsg{
-		gen:  m.taskOpGen,
-		data: reloadData{tasks: m.tasks},
-		meta: mutateMeta{undo: &undoAction{label: "done", restores: []undoRestore{{uuid: "one", status: "pending"}}}},
-	}
-	mv, _ = (&m).handleMutateReloadDone(ok)
+	mv, _ = (&m).handleMutateDone(mutateDoneMsg{gen: m.taskOpGen, meta: mutateMeta{undo: undo}})
 	m = *mv.(*Model)
 	if len(m.undoStack) != 1 || m.undoStack[0].label != "done" {
 		t.Fatalf("undo stack = %#v, want one done entry", m.undoStack)
 	}
 }
 
-func TestBlinkEndSchedulesAsyncDoneForMarkedTask(t *testing.T) {
+// d submits the done job the moment it is pressed; the blink is only the
+// visual confirmation, and the row leaves the list when it ends.
+func TestDoneIsSubmittedWhenBlinkStarts(t *testing.T) {
 	fake := &doneRecordingTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{tasks: blinkTasks()}}
 	m := newBlinkTestModel(t, fake)
 
-	if cmd := m.startBlink(1, true); cmd == nil {
-		t.Fatalf("startBlink with blink enabled returned no tick command")
+	cmd := m.startBlink(1, true)
+	if cmd == nil {
+		t.Fatalf("startBlink returned no command")
 	}
-	var doneCmd tea.Cmd
-	for i := 0; i < blinkCycles; i++ {
-		mv, c := (&m).Update(blinkMsg{})
-		m = *mv.(*Model)
-		doneCmd = c
-	}
-	if doneCmd == nil {
-		t.Fatalf("final blink tick returned no async done command")
-	}
-	if m.blinkID != 0 {
-		t.Fatalf("blinkID not cleared on final blink tick")
+	if m.taskFlight != taskFlightMutating {
+		t.Fatalf("flight = %v at blink start, want the done job running", m.taskFlight)
 	}
 	if len(fake.doneAddrs) != 0 {
 		t.Fatalf("done ran inside Update: %v", fake.doneAddrs)
 	}
-	drainCmds(t, &m, doneCmd)
+	for i := 0; i < blinkCycles; i++ {
+		mv, _ := (&m).Update(blinkMsg{gen: m.blinkGen})
+		m = *mv.(*Model)
+	}
+	if m.blinkID != 0 {
+		t.Fatalf("blinkID not cleared on final blink tick")
+	}
+	if m.taskByUUID("one") != nil {
+		t.Fatalf("done row still listed after its blink ended")
+	}
+
+	mv, _ := (&m).Update(cmdMsg[mutateDoneMsg](t, cmd))
+	m = *mv.(*Model)
 	if len(fake.doneAddrs) != 1 || fake.doneAddrs[0] != "one" {
 		t.Fatalf("done addresses = %v, want [one]", fake.doneAddrs)
-	}
-	if m.taskFlight != taskFlightIdle {
-		t.Fatalf("flight = %v after async done, want idle", m.taskFlight)
 	}
 	if len(m.undoStack) != 1 || m.undoStack[0].label != "done" {
 		t.Fatalf("undo stack = %#v, want one done entry pushed on success", m.undoStack)

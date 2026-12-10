@@ -1,5 +1,53 @@
 # Plan: Run all external Taskwarrior commands asynchronously
 
+## Current behaviour: the gate queues, it never rejects
+
+This section describes the code as it is. The plan below it is kept as the
+design record of the first async rework; where the two disagree (Busy
+rejects, blink key routing, mutate followed by export in one Cmd, synchronous
+startup, D/d/s-only queueing), this section wins.
+
+`task` writers are still strictly serialized by the single-flight gate, but
+the user never waits for it:
+
+- **Job queue** (`internal/ui/queuedactions.go`). Every writer (field
+  mutations, done, delete, undo, `:` commands, `task edit`) is a `taskJob`.
+  If a writer is running, the job is appended to `m.jobs` and started when
+  the gate is free, in order. Inputs close at once. Nothing answers "Busy".
+  Jobs address tasks by UUID, because an earlier job may renumber the IDs.
+- **Optimistic rows** (`internal/ui/optimistic.go`). The change is applied
+  to the in-memory list when the job is accepted. The row is rendered faint
+  and italic (ultra: `…` prefix) until its job has run, and the status line
+  shows `[writing N]` while anything is unwritten. Add-task and `:` commands
+  have no preview; they only count in `[writing N]`.
+- **One confirming export.** Mutation Cmds do not export. A reload is
+  *owed* (`wantReload`) and runs once after the last queued writer, so N
+  queued writes cost N modifies and one export. An export is only applied
+  when no writer is running or queued, so it always reflects every submitted
+  change and can safely replace the optimistic list.
+- **Reads yield to writes.** A running reload is cancelled when a writer
+  arrives (`supersedeReload`) and re-run afterwards with the same follow-up
+  work. Auto-refresh schedules its next tick itself, not from the reload
+  result, so a cancelled reload cannot end the loop.
+- **Failures.** A failed job shows its error (sticky), requests a reload
+  that puts the real state back, and drops queued jobs for the same task.
+  The input is reopened with the typed value unless another input is open.
+- **Blink** is only an animation. `d` submits the done job immediately and
+  the row leaves the list when the blink ends. A new blink ends the current
+  one; `blinkMsg.gen` drops ticks of a replaced tick chain. The blinking row
+  is tracked by UUID across re-renders (`reconcileRowBlink`).
+- **Quit.** The first `q` with unwritten changes writes them and then quits;
+  a second `q` quits at once and loses them; any other key cancels the quit.
+- **Search** re-renders from the rows in memory and runs no export.
+- **Startup** (`ui.WithDeferredLoad`, used by `main.go`) draws the TUI first
+  and runs the first export in the background.
+- **Ultra mode** caches card heights (`ultraCardHeight`), so cursor moves do
+  not render every card.
+- **Diagnostics.** `--debug-log` records every `task` invocation, exports
+  included, with its duration and outcome.
+
+---
+
 **Status:** implemented (Phases 0–D complete; Phase E startup deliberately
 kept synchronous — see "Explicit exceptions" below). The pattern lives in
 `internal/ui/asyncreload.go` (reload-only flights), `internal/ui/asyncmutate.go`

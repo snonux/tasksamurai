@@ -58,6 +58,14 @@ and the next key `1`–`9` opens that one; any other key cancels. With a single
 target `O` opens it directly. Jira issues always open the issue page. Since
 `O` is now a command key, it can no longer be assigned as a number-key hotkey.
 
+Task Samurai never makes you wait for Taskwarrior. A change shows on screen
+the moment you make it and is written in the background; while writes are
+outstanding the row is shown faint and the status line starts with
+`[writing N]`. Further changes queue up behind it, in order. If a write fails,
+the error stays in the status line and the row goes back to its real state.
+Pressing `q` with unwritten changes finishes them first and then quits; press
+`q` again to quit immediately and drop them.
+
 Task Samurai has several toggle keys. Press `v` to switch between the full
 table and a compact view (Pri, Project, Description, Urg). Press `Z` to cycle
 auto-refresh through off → 10s → 60s → 5m → 15m → off; while enabled the task

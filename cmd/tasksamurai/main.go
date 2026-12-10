@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 
 	"git.buetow.org/tasksamurai/internal"
@@ -86,7 +87,19 @@ func main() {
 		fmt.Fprintln(os.Stderr, "failed to initialize Jira:", err)
 		os.Exit(1)
 	}
-	options := []ui.ModelOption{ui.WithConfigEditor(resolvedConfigPath, configReloader(configOpts))}
+	// Without Taskwarrior nothing works, and with a deferred first load the
+	// missing binary would only show up as a status-line error inside the
+	// TUI. Fail here with a clear message instead.
+	if _, err := exec.LookPath("task"); err != nil {
+		fmt.Fprintln(os.Stderr, "failed to load tasks: Taskwarrior (task) not found in PATH:", err)
+		os.Exit(1)
+	}
+	options := []ui.ModelOption{
+		ui.WithConfigEditor(resolvedConfigPath, configReloader(configOpts)),
+		// Draw the TUI first and load the tasks in the background, so a slow
+		// `task export` never delays startup.
+		ui.WithDeferredLoad(),
+	}
 	if startup.Source != nil {
 		options = append(options, ui.WithJira(startup.Jira, startup.Source, startup.ReloadToken))
 	}

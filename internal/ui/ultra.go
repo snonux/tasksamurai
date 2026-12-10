@@ -658,6 +658,12 @@ func (m *Model) renderUltraCard(t task.Task, width int, selected bool, re *regex
 	if card == "" {
 		return ""
 	}
+	if m.isPendingWrite(t) {
+		// Same meaning as the faint table row: not written to Taskwarrior yet.
+		lines := strings.SplitN(card, "\n", 2)
+		lines[0] = "… " + lines[0]
+		card = strings.Join(lines, "\n")
+	}
 	blink := m.blinkID != 0 && m.blinkOn && t.ID == m.blinkID
 	if blink {
 		lines := strings.SplitN(card, "\n", 2)
@@ -1057,13 +1063,48 @@ func (m *Model) ultraCardMetrics(tasks []task.Task) (int, []int) {
 	selected := m.ultraVisibleCursor(tasks)
 	heights := make([]int, len(tasks))
 	for i, t := range tasks {
-		card := m.renderUltraCard(t, width, i == selected, m.ultraSearchRegex)
-		if card == "" {
-			continue
-		}
-		heights[i] = lipgloss.Height(card)
+		heights[i] = m.ultraCardHeight(t, width, i == selected)
 	}
 	return budget, heights
+}
+
+// ultraHeightKey identifies everything a card's rendered height depends on.
+type ultraHeightKey struct {
+	width                    int
+	selected, blink, pending bool
+	search                   string
+	task                     string
+}
+
+// ultraCardHeight returns the rendered height of t's card, from a cache.
+// Scrolling needs the height of every card, and rendering all of them with
+// lipgloss on each cursor move made j/k stall on long lists: that was the one
+// place where the UI goroutine itself was slow. The cache is keyed by the
+// card's full input, so an edited task simply misses; it is emptied whenever
+// the task list is replaced (processTasks) so it cannot grow without bound.
+func (m *Model) ultraCardHeight(t task.Task, width int, selected bool) int {
+	key := ultraHeightKey{
+		width:    width,
+		selected: selected,
+		blink:    m.blinkID != 0 && m.blinkOn && t.ID == m.blinkID,
+		pending:  m.isPendingWrite(t),
+		task:     fmt.Sprintf("%+v", t),
+	}
+	if m.ultraSearchRegex != nil {
+		key.search = m.ultraSearchRegex.String()
+	}
+	if height, ok := m.ultraHeights[key]; ok {
+		return height
+	}
+	height := 0
+	if card := m.renderUltraCard(t, width, selected, m.ultraSearchRegex); card != "" {
+		height = lipgloss.Height(card)
+	}
+	if m.ultraHeights == nil {
+		m.ultraHeights = make(map[ultraHeightKey]int)
+	}
+	m.ultraHeights[key] = height
+	return height
 }
 
 func ultraVisibleCountFrom(heights []int, start, budget int) int {
@@ -1319,8 +1360,7 @@ func (m *Model) handleUltraEditTask() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	m.editID = id
-	return m, m.editCmd(m.taskAddressByID(id))
+	return m, m.scheduleTaskEdit(id, m.taskAddressByID(id))
 }
 
 func (m *Model) handleUltraToggleStart() (tea.Model, tea.Cmd) {

@@ -87,12 +87,13 @@ type undoAction struct {
 // A blink cycles the selected row's highlight on/off after a modification.
 type blinkState struct {
 	blinkID       int    // task ID currently being blinked (0 = none)
-	blinkAddr     string // CLI address of the blinked task (UUID preferred)
+	blinkUUID     string // UUID of the blinked task; re-resolves blinkID after re-renders
 	blinkRow      int    // row index in the table (-1 if not found)
 	blinkOn       bool   // whether the highlight is currently inverted
 	blinkCount    int    // number of blink cycles completed so far
-	blinkMarkDone bool   // whether to mark the task done after blinking
+	blinkMarkDone bool   // whether the row leaves the list when the blink ends
 	blinkEnabled  bool   // when false, skip animation and complete immediately
+	blinkGen      int    // generation of the live tick chain; older ticks are dropped
 }
 
 // autoRefreshState drives the periodic background reload of the task list.
@@ -315,7 +316,9 @@ type Model struct {
 	filters []string
 	tasks   []task.Task
 	twTasks []task.Task
-	jira    jiraState
+	// ultraHeights caches rendered ultra card heights (ultraCardHeight).
+	ultraHeights map[ultraHeightKey]int
+	jira         jiraState
 
 	// completedWindow is the completed-task display window toggled by the
 	// V key: 0 hides completed tasks; 24h/4h/1h additionally show tasks
@@ -381,7 +384,10 @@ type openFileDoneMsg struct {
 	taskID int
 }
 
-type blinkMsg struct{}
+// blinkMsg is one blink animation tick. gen identifies the tick chain that
+// produced it: every newly started blink begins a fresh chain, and ticks of
+// the chain it replaced are ignored so the animation never runs double speed.
+type blinkMsg struct{ gen int }
 
 // autoRefreshMsg is emitted by the auto-refresh timer to trigger a
 // background reload of the task list. The gen field carries the generation
@@ -485,6 +491,8 @@ func prepareDescriptionTempFile(description string, newTempFile func() (descript
 // (taskAddress) — the UUID, so the editor opens the intended task even if
 // Taskwarrior renumbered IDs since the in-memory list was loaded.
 func (m *Model) editCmd(addr string) tea.Cmd {
+	// Guarded here as well as in scheduleTaskEdit: this is the boundary that
+	// actually starts task(1), and a Jira key must never reach it.
 	if strings.HasPrefix(addr, "jira:") {
 		m.statusMsg = "Jira summaries use the inline editor"
 		return nil
@@ -523,8 +531,14 @@ func launchDescriptionEditorCmd(tmpPath string) tea.Cmd {
 	})
 }
 
-func blinkCmd() tea.Cmd {
-	return tea.Tick(blinkInterval, func(time.Time) tea.Msg { return blinkMsg{} })
+func blinkCmd(gen int) tea.Cmd {
+	return tea.Tick(blinkInterval, func(time.Time) tea.Msg { return blinkMsg{gen: gen} })
+}
+
+// newBlinkTick starts a fresh tick chain, retiring the previous one.
+func (m *Model) newBlinkTick() tea.Cmd {
+	m.blinkGen++
+	return blinkCmd(m.blinkGen)
 }
 
 // autoRefreshCmd schedules the next auto-refresh tick after the configured
@@ -598,76 +612,99 @@ func (m *Model) startDetailBlink(fieldIndex int) tea.Cmd {
 	m.detailFollowField = fieldIndex
 	m.detailFollowPrevLine = -1
 	m.detailFollowPrevEnd = -1
-	return blinkCmd()
+	return m.newBlinkTick()
 }
 
 // finishBlinkImmediately ends a blink that will never be animated: either
 // blinking is disabled, or the task has no row in the current table to flash.
-// It performs the deferred "done" the animation would have run at the end of
-// the cycle as an async gated Cmd (mutate + reload) and clears the blink
-// state. The blink flight is armed before blinkID is cleared so no window
-// exists where neither blink routing nor the gate blocks action keys.
-//
-// Clearing blinkID is what keeps the UI responsive. Update() routes every
-// keypress to handleBlinkingState while blinkID != 0, and only a blinkMsg
-// tick clears it again. Returning with blinkID set but no tick scheduled
-// wedges the session for good: navigation keys still work while every action
-// key is silently swallowed. See docs/debugging.md.
-func (m *Model) finishBlinkImmediately(id int, markDone bool) tea.Cmd {
-	var cmd tea.Cmd
-	if markDone {
-		addr := m.blinkDoneAddress(id)
-		cmd = m.scheduleMutateReload("Marking done…", mutateMeta{undo: m.doneUndoForID(id)}, doneOp(addr))
-	}
+// A done blink takes its row off the list right away.
+func (m *Model) finishBlinkImmediately() {
+	uuid, markDone := m.blinkUUID, m.blinkMarkDone
 	m.clearRowBlink()
-	return cmd
-}
-
-// blinkDoneAddress returns the address the deferred done command should
-// target: the address captured when the blink started, falling back to the
-// raw numeric ID (or an invalid marker) only when no address was captured.
-func (m *Model) blinkDoneAddress(id int) string {
-	if m.blinkAddr != "" {
-		return m.blinkAddr
+	if markDone {
+		m.applyLocalDone(uuid)
 	}
-	return strconv.Itoa(id)
 }
 
+// endRowBlink finishes a running row blink early, as if its last tick had
+// arrived. A new blink calls it so the previous row is not left highlighted
+// and a done row still leaves the list.
+func (m *Model) endRowBlink() {
+	if m.blinkID == 0 {
+		return
+	}
+	m.blinkOn = false
+	m.updateBlinkRow()
+	m.finishBlinkImmediately()
+}
+
+// reconcileRowBlink re-resolves the blinking row after the task list was
+// replaced (an applied export or a local patch). The blink is purely visual
+// and no longer blocks keys, so the list can change under it: the numeric ID
+// may now belong to another task, and only the UUID still names the row.
+func (m *Model) reconcileRowBlink() {
+	if m.blinkID == 0 {
+		return
+	}
+	if m.blinkUUID == "" {
+		m.blinkRow = m.taskIndexByID(m.blinkID)
+		return
+	}
+	for i := range m.tasks {
+		if m.tasks[i].UUID == m.blinkUUID {
+			m.blinkID, m.blinkRow = m.tasks[i].ID, i
+			return
+		}
+	}
+	// The row is gone (done confirmed, deleted, filtered out).
+	m.clearRowBlink()
+}
+
+// submitDone submits the Taskwarrior done job for the task with id. It
+// reports false when the job was not accepted.
+func (m *Model) submitDone(id int) (tea.Cmd, bool) {
+	addr := m.taskAddressByID(id)
+	if addr == "" {
+		addr = strconv.Itoa(id)
+	}
+	meta := mutateMeta{undo: m.doneUndoForID(id), addr: addr}
+	return m.submitMutation("Marking done…", meta, doneOp(addr))
+}
+
+// startBlink flashes the row of task id as visual confirmation. With
+// markDone it also submits the done job right away and removes the row when
+// the animation ends, so the list reacts at once while Taskwarrior writes in
+// the background. The blink never blocks keys; starting another one simply
+// finishes the current one early.
 func (m *Model) startBlink(id int, markDone bool) tea.Cmd {
+	var doneCmd tea.Cmd
 	if markDone {
 		if t := m.taskByID(id); isJiraTask(t) {
 			return m.scheduleJiraTransition(t, "done")
 		}
-	}
-	if markDone && m.blockJiraAddress(m.taskAddressByID(id), "d") {
-		return nil
-	}
-	m.blinkID = id
-	// Capture the CLI address now: Taskwarrior renumbers pending IDs whenever
-	// the working set changes, so by the time the blink ends (or a reload in
-	// between re-rendered the list) the numeric ID may no longer match the
-	// CLI's numbering. The deferred done must hit the task the user saw.
-	m.blinkAddr = m.taskAddressByID(id)
-	m.blinkMarkDone = markDone
-
-	if !m.blinkEnabled {
-		return m.finishBlinkImmediately(id, markDone)
-	}
-
-	m.blinkRow = -1
-	for i, tsk := range m.tasks {
-		if tsk.ID == id {
-			m.blinkRow = i
-			break
+		if m.blockJiraAddress(m.taskAddressByID(id), "d") {
+			return nil
+		}
+		var ok bool
+		if doneCmd, ok = m.submitDone(id); !ok {
+			return nil
 		}
 	}
-	if m.blinkRow == -1 {
-		// The task is not visible in the current table: callers reload before
-		// blinking, so an edit that pushed the task out of the active filter
-		// (a due date moved past the filter window, a new wait date) leaves
-		// nothing to animate. Finish the blink now rather than returning with
-		// blinkID set and no tick scheduled.
-		return m.finishBlinkImmediately(id, markDone)
+	m.endRowBlink()
+	m.blinkRow = m.taskIndexByID(id)
+	m.blinkID = id
+	m.blinkUUID = ""
+	if m.blinkRow >= 0 {
+		m.blinkUUID = m.tasks[m.blinkRow].UUID
+	}
+	m.blinkMarkDone = markDone
+
+	if !m.blinkEnabled || m.blinkRow == -1 {
+		// Nothing to animate. A task can be outside the current table when
+		// an edit pushed it out of the active filter (a due date moved past
+		// the filter window, a new wait date).
+		m.finishBlinkImmediately()
+		return doneCmd
 	}
 	if m.disco {
 		m.theme = RandomTheme()
@@ -676,7 +713,7 @@ func (m *Model) startBlink(id int, markDone bool) tea.Cmd {
 	m.blinkOn = true
 	m.blinkCount = 0
 	m.updateBlinkRow()
-	return blinkCmd()
+	return tea.Batch(doneCmd, m.newBlinkTick())
 }
 
 // New creates a new UI model with the provided rows.
@@ -727,12 +764,33 @@ func NewWithTaskwarrior(filters []string, browserCmd string, tw task.Taskwarrior
 	m.defaultTheme = DefaultTheme()
 	m.theme = m.defaultTheme
 
+	if m.initialLoadPending {
+		// Deferred load (WithDeferredLoad): start with an empty table so the
+		// TUI can draw at once; Init schedules the first export.
+		data := reloadData{}
+		m.processTasks(&data)
+		m.renderTasks(data)
+		m.wantReload(reloadMeta{})
+		return m, nil
+	}
 	if err := m.reload(); err != nil {
 		m.cancelTaskOperations()
 		return Model{}, err
 	}
 
 	return m, nil
+}
+
+// WithDeferredLoad makes the constructor return before the first export has
+// run. A slow `task export` (large database, sync, hooks) then no longer
+// delays the first frame: the TUI opens with "Loading tasks…" and fills in
+// when Taskwarrior answers. A failing export is reported in the status line
+// (space retries) instead of preventing startup.
+func WithDeferredLoad() ModelOption {
+	return func(m *Model) error {
+		m.initialLoadPending = true
+		return nil
+	}
 }
 
 func (m *Model) newTable(rows []atable.Row) (atable.Model, atable.Styles) {
@@ -777,7 +835,9 @@ func (m *Model) processTasks(data *reloadData) {
 	}
 	data.tasks = m.mergeJiraRows(data.tasks)
 	m.tasks = data.tasks
+	m.ultraHeights = nil
 	assignCompletedDisplayIDs(m.tasks)
+	m.reconcileRowBlink()
 	m.total = m.taskwarriorClient().TotalTasks(data.tasks)
 	m.inProgress = m.taskwarriorClient().InProgressTasks(data.tasks)
 	m.due = m.taskwarriorClient().DueTasks(data.tasks, time.Now())
@@ -906,7 +966,14 @@ func (m *Model) buildTaskRows(tasks []task.Task) []atable.Row {
 }
 
 // Init implements tea.Model.
-func (m *Model) Init() tea.Cmd { return m.scheduleJiraReload(false) }
+func (m *Model) Init() tea.Cmd {
+	// With a deferred load the first export is owed from the constructor.
+	first := m.startWantedReload()
+	if first != nil && m.initialLoadPending {
+		m.statusMsg = "Loading tasks…"
+	}
+	return tea.Batch(first, m.scheduleJiraReload(false))
+}
 
 // update is the message dispatcher behind Update (queuedactions.go), which
 // wraps it to replay task actions queued while a flight was busy.
@@ -940,8 +1007,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleShellDone(msg)
 	case taskReloadDoneMsg:
 		return m.handleTaskReloadDone(msg)
-	case mutateReloadDoneMsg:
-		return m.handleMutateReloadDone(msg)
+	case mutateDoneMsg:
+		return m.handleMutateDone(msg)
 	case deleteSeriesDoneMsg:
 		return m.handleDeleteSeriesDone(msg)
 	case undoActionDoneMsg:
@@ -967,7 +1034,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case openFileDoneMsg:
 		return m.handleOpenFileDone(msg)
 	case blinkMsg:
-		return m.handleBlinkMsg()
+		return m.handleBlinkMsg(msg)
 	case autoRefreshMsg:
 		return m.handleAutoRefresh(msg)
 	case clearStatusMsg:
@@ -983,22 +1050,13 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.anyInputActive() && !m.showHelp && m.blockJiraAction(msg.String()) {
 			return m, nil
 		}
-		// While a blink or blocking Taskwarrior flight runs, D/d/s are queued
-		// against the selected task and replayed once the gate frees up
-		// (queuedactions.go). Without this they reached the table keymap,
-		// where d means half-page-down and made the cursor jump.
-		if (m.blinkID != 0 || m.taskFlightBlocks()) && !m.anyInputActive() && !m.showHelp &&
-			m.queueTaskActionKey(msg.String()) {
-			return m, nil
-		}
-		// Handle blinking state first
-		if m.blinkID != 0 {
-			return m.handleBlinkingState(msg)
-		}
-		// While a blocking Taskwarrior flight is running, only allow navigation
-		// and quit so sync mutate/reload paths cannot overlap the in-flight Cmd.
-		if m.taskFlightBlocks() {
-			return m.handleBusyFlightKey(msg)
+		// No key is ever held back for Taskwarrior: a blink is only visual
+		// and writers queue behind the gate (queuedactions.go), so every
+		// press is handled right away whatever task(1) is doing.
+		if m.quitWhenDrained && msg.String() != "q" && msg.String() != "Q" {
+			// Any other key means the user carries on working.
+			m.quitWhenDrained = false
+			m.statusMsg = "Quit cancelled"
 		}
 		if handled, model, cmd := m.handleOverlayKey(msg); handled {
 			return model, cmd
@@ -1115,25 +1173,20 @@ func (m *Model) handleWindowResize(msg tea.WindowSizeMsg) (tea.Model, tea.Cmd) {
 
 // handleBlinkMsg advances every blink animation that is currently running.
 //
-// The detail-view field blink and the table row blink share one blinkMsg
-// tick, so both must be advanced on every tick and a new tick scheduled
-// while either is still going. Letting the detail blink consume a tick and
-// return early stranded an in-flight row blink with blinkID set and nothing
-// scheduled to clear it, which silently swallowed every action keypress from
-// then on. See docs/debugging.md.
-func (m *Model) handleBlinkMsg() (tea.Model, tea.Cmd) {
-	detailBlinking := m.advanceDetailBlink()
-	cmd := m.advanceRowBlink()
-	// The row blink is still running when blinkID is set; the returned cmd is
-	// the async Done pipeline scheduled on the final tick. Batch it with the
-	// next blink tick so a still-running detail blink can never drop it.
-	switch {
-	case detailBlinking && cmd != nil:
-		return m, tea.Batch(blinkCmd(), cmd)
-	case detailBlinking, m.blinkID != 0:
-		return m, blinkCmd()
+// The detail-view field blink and the table row blink share one tick chain,
+// so both must be advanced on every tick and a new tick scheduled while
+// either is still going. Ticks from a chain that a newer blink replaced are
+// dropped (see blinkMsg).
+func (m *Model) handleBlinkMsg(msg blinkMsg) (tea.Model, tea.Cmd) {
+	if msg.gen != m.blinkGen {
+		return m, nil
 	}
-	return m, cmd
+	detailBlinking := m.advanceDetailBlink()
+	m.advanceRowBlink()
+	if detailBlinking || m.blinkID != 0 {
+		return m, blinkCmd(m.blinkGen)
+	}
+	return m, nil
 }
 
 // advanceDetailBlink toggles the detail-view field highlight for this tick
@@ -1155,41 +1208,26 @@ func (m *Model) advanceDetailBlink() bool {
 	return false
 }
 
-// advanceRowBlink toggles the table row highlight for this tick and returns
-// the async pipeline Cmd scheduled on the final tick (deferred "done" mutate
-// + reload). The reload that used to run after every blink end is gone: every
-// blink is now started from a *DoneMsg that already applied fresh export
-// data, and no table-changing action can run while blinkID is set (keys are
-// routed to handleBlinkingState and auto-refresh skips blinks).
-func (m *Model) advanceRowBlink() tea.Cmd {
+// advanceRowBlink toggles the table row highlight for this tick. On the last
+// tick the highlight is removed and, for a done blink, the row leaves the
+// list (the done job itself was submitted when the blink started).
+func (m *Model) advanceRowBlink() {
 	if m.blinkID == 0 {
-		return nil
+		return
 	}
-
 	m.blinkOn = !m.blinkOn
 	m.blinkCount++
-	m.updateBlinkRow()
 	if m.blinkCount < blinkCycles {
-		return nil
+		m.updateBlinkRow()
+		return
 	}
-
-	id := m.blinkID
-	mark := m.blinkMarkDone
-	addr := m.blinkDoneAddress(id)
-	var cmd tea.Cmd
-	if mark {
-		// Arm the mutating flight before clearing blinkID (see
-		// docs/async-task-commands.md, blink-end flight arming order).
-		cmd = m.scheduleMutateReload("Marking done…", mutateMeta{undo: m.doneUndoForID(id)}, doneOp(addr))
-	}
-	m.clearRowBlink()
-	return cmd
+	m.endRowBlink()
 }
 
 // clearRowBlink resets all table-row blink state.
 func (m *Model) clearRowBlink() {
 	m.blinkID = 0
-	m.blinkAddr = ""
+	m.blinkUUID = ""
 	m.blinkRow = -1
 	m.blinkOn = false
 	m.blinkCount = 0
@@ -1222,17 +1260,20 @@ func (m *Model) handleAutoRefresh(msg autoRefreshMsg) (tea.Model, tea.Cmd) {
 	if interval <= 0 {
 		interval = autoRefreshDefaultInterval
 	}
-	// Skip while editing, blinking, or any Taskwarrior flight is active.
+	// The next tick is always scheduled here, independent of the reload:
+	// a reload can be cancelled by a writer and re-run later, and tying the
+	// loop to its completion would let that silently end auto-refresh.
+	tick := autoRefreshCmd(interval, m.autoRefreshGen)
+	// Skip while the user is typing, while any Taskwarrior flight is active
+	// or while writes are still queued (their own reload follows anyway).
 	// Do not use shellActive: it is cleared before shellRunCmd returns, so
-	// it is false while the shell task is still running — taskFlight covers that.
-	// The next auto-refresh tick is armed from handleTaskReloadDone (reloadReasonAuto)
-	// so this handler does not Batch a Tick together with the export Cmd.
-	if !m.anyInputActive() && m.blinkID == 0 && !m.taskFlightActive() {
-		if cmd := m.scheduleTaskReload("Reloading…", reloadMeta{reason: reloadReasonAuto}, false); cmd != nil {
-			return m, tea.Batch(cmd, m.scheduleJiraReload(false), m.scheduleJiraFilters(false))
+	// it is false while the shell task is still running; taskFlight covers that.
+	if !m.anyInputActive() && !m.taskFlightActive() && m.unwrittenChanges() == 0 {
+		if cmd := m.scheduleTaskReload(reloadMeta{reason: reloadReasonAuto}); cmd != nil {
+			return m, tea.Batch(cmd, m.scheduleJiraReload(false), m.scheduleJiraFilters(false), tick)
 		}
 	}
-	return m, autoRefreshCmd(interval, m.autoRefreshGen)
+	return m, tick
 }
 
 // View renders the table UI.
@@ -1637,6 +1678,10 @@ func (m *Model) taskToRowSearch(t task.Task, re *regexp.Regexp, styles atable.St
 	}
 	if t.ID == m.blinkID && m.blinkOn {
 		rowStyle = rowStyle.Reverse(true)
+	}
+	if m.isPendingWrite(t) {
+		// The row shows a change Taskwarrior has not written yet.
+		rowStyle = rowStyle.Italic(true).Faint(true)
 	}
 
 	tags := strings.Join(taskDisplayTags(t), " ")

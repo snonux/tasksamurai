@@ -53,11 +53,8 @@ func TestBeginTaskFlightRejectsSecondBlockingFlight(t *testing.T) {
 	if m.beginTaskFlight(taskFlightReloading, "Reloading…") {
 		t.Fatal("second blocking flight should be rejected")
 	}
-	if !m.rejectIfBusy() {
-		t.Fatal("rejectIfBusy should be true during shell flight")
-	}
-	if !strings.Contains(m.statusMsg, "Busy:") {
-		t.Fatalf("statusMsg = %q, want Busy prefix", m.statusMsg)
+	if !m.writerBusy() || m.unwrittenChanges() != 1 {
+		t.Fatal("shell flight should count as a running writer")
 	}
 }
 
@@ -87,7 +84,9 @@ func (f *completionSourcesTaskwarrior) LoadCompletionSources(context.Context) ta
 	return task.CompletionSources{Commands: []string{"next"}}
 }
 
-func TestShellEnterRejectedWhenBusyKeepsPrompt(t *testing.T) {
+// Enter on the `:` prompt while another writer runs closes the prompt at
+// once and queues the command behind that writer.
+func TestShellEnterQueuedWhileWriterBusy(t *testing.T) {
 	fake := &completionSourcesTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
 			tasks: []task.Task{{ID: 1, UUID: "u1", Description: "a", Status: "pending"}},
@@ -110,20 +109,23 @@ func TestShellEnterRejectedWhenBusyKeepsPrompt(t *testing.T) {
 		mv, _ = (&m).Update(tea.KeyPressMsg{Code: r, Text: string(r)})
 		m = *mv.(*Model)
 	}
-	if !m.beginTaskFlight(taskFlightReloading, "Reloading…") {
-		t.Fatal("could not arm reloading flight")
+	if !m.beginTaskFlight(taskFlightMutating, "Deleting…") {
+		t.Fatal("could not arm a writer flight")
 	}
 
 	mv, cmd = (&m).Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = *mv.(*Model)
 	if cmd != nil {
-		t.Fatal("Enter should not start shell while busy")
+		t.Fatal("Enter should not start the shell command while another writer runs")
 	}
-	if !m.shellActive {
-		t.Fatal("Busy Enter should keep the shell prompt open")
+	if m.shellActive {
+		t.Fatal("Enter should close the shell prompt even while busy")
 	}
-	if !strings.Contains(m.statusMsg, "Busy:") {
-		t.Fatalf("statusMsg = %q, want Busy", m.statusMsg)
+	if len(m.jobs) != 1 || m.jobs[0].kind != taskFlightShell {
+		t.Fatalf("queued jobs = %d, want the shell command", len(m.jobs))
+	}
+	if strings.Contains(m.statusMsg, "Busy") {
+		t.Fatalf("statusMsg = %q, want no Busy reject", m.statusMsg)
 	}
 }
 
@@ -210,6 +212,10 @@ func TestQuitInvalidatesTaskFlights(t *testing.T) {
 	}
 	liveGen := m.taskOpGen
 
+	// The first q waits for the running writer; the second quits now.
+	if _, wait := m.handleQuitKey(); wait != nil {
+		t.Fatal("first q should wait for the running writer")
+	}
 	_, quitCmd := m.handleQuitKey()
 	if quitCmd == nil {
 		t.Fatal("want tea.Quit")
@@ -262,7 +268,7 @@ func TestStaleCompletionAfterSupersedeIgnored(t *testing.T) {
 	}
 }
 
-func TestAutoRefreshSkipsDuringFlightAndBlink(t *testing.T) {
+func TestAutoRefreshSkipsDuringFlight(t *testing.T) {
 	fake := &countingExportTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
 			tasks: []task.Task{{ID: 1, UUID: "u1", Description: "a", Status: "pending"}},
@@ -277,18 +283,10 @@ func TestAutoRefreshSkipsDuringFlightAndBlink(t *testing.T) {
 	m.autoRefreshGen = 1
 	m.autoRefreshInterval = time.Nanosecond
 
-	m.blinkID = 9
-	mv, _ := (&m).Update(autoRefreshMsg{gen: 1})
-	m = *mv.(*Model)
-	if fake.exports != baseline {
-		t.Fatalf("auto-refresh ran during blink: exports %d -> %d", baseline, fake.exports)
-	}
-
-	m.blinkID = 0
 	if !m.beginTaskFlight(taskFlightShell, "Running task…") {
 		t.Fatal("arm shell")
 	}
-	mv, _ = (&m).Update(autoRefreshMsg{gen: 1})
+	mv, _ := (&m).Update(autoRefreshMsg{gen: 1})
 	m = *mv.(*Model)
 	if fake.exports != baseline {
 		t.Fatalf("auto-refresh ran during flight: exports %d -> %d", baseline, fake.exports)
@@ -342,7 +340,9 @@ func TestCancelCompletingFlightOnEsc(t *testing.T) {
 	}
 }
 
-func TestBusyFlightKeyRejectsMutationsAllowsNav(t *testing.T) {
+// No key is held back while a writer runs: prompts open, single-task actions
+// are queued, navigation works.
+func TestKeysAreNeverRejectedWhileWriterRuns(t *testing.T) {
 	fake := &fakeTaskwarrior{
 		tasks: []task.Task{
 			{ID: 1, UUID: "u1", Description: "a", Status: "pending"},
@@ -355,27 +355,33 @@ func TestBusyFlightKeyRejectsMutationsAllowsNav(t *testing.T) {
 	}
 	mv, _ := (&m).Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = *mv.(*Model)
+	// No blink: its tick would be the only command the s press returns.
+	m.blinkEnabled = false
 	if !m.beginTaskFlight(taskFlightShell, "Running task…") {
 		t.Fatal("arm shell")
 	}
 
-	// Keys that open editors/prompts are rejected outright.
-	mv, cmd := (&m).Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	mv, _ = (&m).Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
 	m = *mv.(*Model)
-	if cmd != nil || m.prioritySelecting {
-		t.Fatal("p should not start work while busy")
+	if !m.prioritySelecting {
+		t.Fatalf("p did not open the priority picker while busy: status %q", m.statusMsg)
 	}
-	if !strings.Contains(m.statusMsg, "Busy:") {
-		t.Fatalf("statusMsg = %q, want Busy", m.statusMsg)
-	}
-	// Immediate single-task actions are queued instead of dropped.
-	mv, cmd = (&m).Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	mv, _ = (&m).Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = *mv.(*Model)
+
+	mv, cmd := (&m).Update(tea.KeyPressMsg{Code: 's', Text: "s"})
 	m = *mv.(*Model)
 	if cmd != nil {
-		t.Fatal("s should not start work while busy")
+		t.Fatal("s should not start task(1) while another writer runs")
 	}
-	if len(m.queuedActions) != 1 || m.queuedActions[0].key != "s" {
-		t.Fatalf("queue = %#v, want queued s", m.queuedActions)
+	if len(m.jobs) != 1 || m.jobs[0].uuid != "u1" {
+		t.Fatalf("queued jobs = %d, want the start of u1", len(m.jobs))
+	}
+	if m.taskByUUID("u1").Start == "" {
+		t.Fatal("queued start is not shown on the row")
+	}
+	if strings.Contains(m.statusMsg, "Busy") {
+		t.Fatalf("statusMsg = %q, want no Busy reject", m.statusMsg)
 	}
 
 	before := m.tbl.Cursor()
@@ -448,8 +454,8 @@ func TestTaskFlightStateEndsCleanly(t *testing.T) {
 	if m.taskFlightActive() {
 		t.Fatalf("flight still active: %s", m.taskFlight)
 	}
-	if m.rejectIfBusy() {
-		t.Fatal("rejectIfBusy after end")
+	if m.writerBusy() || m.unwrittenChanges() != 0 {
+		t.Fatal("writer still counted as busy after end")
 	}
 }
 

@@ -184,10 +184,8 @@ func (m *Model) rebuildJiraRows() {
 	data := reloadData{tasks: cloneTasks(m.twTasks), ultraFilterIDs: m.ultraFilteredTaskIDs()}
 	m.processTasks(&data)
 	m.renderTasks(data)
-	if m.blinkID != 0 {
-		m.blinkRow = m.taskIndexByID(m.blinkID)
-		m.updateBlinkRow()
-	}
+	// processTasks re-resolved the blinking row (reconcileRowBlink).
+	m.updateBlinkRow()
 }
 
 func (m *Model) mergeJiraRows(tw []task.Task) []task.Task {

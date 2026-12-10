@@ -211,6 +211,29 @@ func drainCmds(t *testing.T, m *Model, cmd tea.Cmd) {
 	}
 }
 
+// cmdMsg runs cmd, expanding batches, and returns the first message of type
+// T. Tests use it to pick one pipeline result out of a batch that also holds
+// blink ticks, and to keep a writer "in flight" simply by not running it yet.
+func cmdMsg[T tea.Msg](t *testing.T, cmd tea.Cmd) T {
+	t.Helper()
+	return pickMsg[T](t, runCmdMsgs(cmd))
+}
+
+// pickMsg returns the first message of type T from msgs. Use it with
+// runCmdMsgs when several results of one batch are needed: a batch holding a
+// tea.Tick must only be run once, because the tick's timer fires only once.
+func pickMsg[T tea.Msg](t *testing.T, msgs []tea.Msg) T {
+	t.Helper()
+	for _, msg := range msgs {
+		if typed, ok := msg.(T); ok {
+			return typed
+		}
+	}
+	var zero T
+	t.Fatalf("command produced no %T", zero)
+	return zero
+}
+
 func TestNewWithTaskwarriorUsesFakeForAddTask(t *testing.T) {
 	fake := &fakeTaskwarrior{
 		tasks: []task.Task{
@@ -1110,14 +1133,10 @@ func TestDoneHotkey(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	mv, _ := (&m).Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	// d submits the done job at once; draining runs it, the blink and the
+	// confirming reload.
+	mv, cmd := (&m).Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
 	m = *mv.(*Model)
-	var cmd tea.Cmd
-	for i := 0; i < blinkCycles; i++ {
-		mp := &m
-		mv, cmd = mp.Update(blinkMsg{})
-		m = *mv.(*Model)
-	}
 	drainCmds(t, &m, cmd)
 
 	data, err := os.ReadFile(doneFile)
@@ -1162,15 +1181,9 @@ func TestUndoHotkey(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	mv, _ := (&m).Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	mv, doneCmd := (&m).Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
 	m = *mv.(*Model)
-	var blinkCmd tea.Cmd
-	for i := 0; i < blinkCycles; i++ {
-		mp := &m
-		mv, blinkCmd = mp.Update(blinkMsg{})
-		m = *mv.(*Model)
-	}
-	drainCmds(t, &m, blinkCmd)
+	drainCmds(t, &m, doneCmd)
 	mp := &m
 	mv, cmd := mp.Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
 	m = *mv.(*Model)
@@ -2159,9 +2172,6 @@ func TestRecurringSeriesRecurrenceFailurePreservesErrorCommand(t *testing.T) {
 	if m.recurEditing {
 		t.Fatalf("recurrence input should exit edit mode on commit")
 	}
-	if m.blinkID != 0 {
-		t.Fatalf("success blink started for failed recurrence edit: blinkID=%d", m.blinkID)
-	}
 	drainCmds(t, &m, cmd)
 	if !strings.Contains(m.statusMsg, "series failed") {
 		t.Fatalf("statusMsg = %q, want recurrence error", m.statusMsg)
@@ -2273,7 +2283,7 @@ func TestHandleRecurrenceModeDetailBlinkTargetsRecurField(t *testing.T) {
 	}
 	// Stop at the DoneMsg: draining would run the blink animation to
 	// completion and clear the blink state under assertion.
-	mv, _ = (&m).Update(cmd().(mutateReloadDoneMsg))
+	mv, _ = (&m).Update(cmdMsg[mutateDoneMsg](t, cmd))
 	m = *mv.(*Model)
 	current = m.currentDetailTask()
 	if current == nil {
@@ -2311,7 +2321,7 @@ func TestHandleRecurrenceModeDetailFallsBackWhenRecurrenceRemoved(t *testing.T) 
 	}
 	// Stop at the DoneMsg: draining would run the blink animation to
 	// completion and clear the blink state under assertion.
-	mv, _ = (&m).Update(cmd().(mutateReloadDoneMsg))
+	mv, _ = (&m).Update(cmdMsg[mutateDoneMsg](t, cmd))
 	m = *mv.(*Model)
 	current = m.currentDetailTask()
 	if current == nil {
@@ -3184,9 +3194,13 @@ func TestQuitCancelsRunningShellCommand(t *testing.T) {
 		t.Fatalf("shell command did not start")
 	}
 
+	// The first q waits for the running command; the second quits now.
+	if _, wait := m.handleQuitKey(); wait != nil || !m.quitWhenDrained {
+		t.Fatalf("first q should wait for the running command")
+	}
 	_, quitCmd := m.handleQuitKey()
 	if quitCmd == nil {
-		t.Fatalf("quit returned nil command; want tea.Quit")
+		t.Fatalf("second quit returned nil command; want tea.Quit")
 	}
 
 	select {

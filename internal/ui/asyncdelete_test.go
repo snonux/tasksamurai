@@ -149,8 +149,9 @@ func TestDeleteHotkeySchedulesMutatingFlight(t *testing.T) {
 	}
 }
 
-// TestDeleteQueuedWhenBusy: D during another blocking flight must not
-// mutate synchronously; it is queued and runs once the flight ends.
+// TestDeleteQueuedWhenBusy: D during another writer's flight must not
+// mutate synchronously; the row disappears at once and the delete itself is
+// queued and runs once the flight ends.
 func TestDeleteQueuedWhenBusy(t *testing.T) {
 	fake := &statusRecordingTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
@@ -174,8 +175,11 @@ func TestDeleteQueuedWhenBusy(t *testing.T) {
 	if len(fake.statuses) != baseline {
 		t.Fatal("busy delete mutated")
 	}
-	if len(m.queuedActions) != 1 || !strings.Contains(m.statusMsg, "Queued") {
-		t.Fatalf("queue = %#v status = %q, want one queued delete", m.queuedActions, m.statusMsg)
+	if len(m.jobs) != 1 || strings.Contains(m.statusMsg, "Busy") {
+		t.Fatalf("queued jobs = %d status = %q, want one queued delete", len(m.jobs), m.statusMsg)
+	}
+	if len(m.tasks) != 0 {
+		t.Fatalf("deleted row still shown while its delete is queued")
 	}
 
 	// Once the shell flight is over, the next message drains the queue.
@@ -190,15 +194,15 @@ func TestDeleteQueuedWhenBusy(t *testing.T) {
 	if len(fake.statuses) != baseline+1 || fake.statuses[baseline].uuid != "u1" {
 		t.Fatalf("statuses = %#v, want u1 deleted", fake.statuses)
 	}
-	if len(m.queuedActions) != 0 {
-		t.Fatalf("queue not drained: %#v", m.queuedActions)
+	if len(m.jobs) != 0 {
+		t.Fatalf("queue not drained: %d jobs", len(m.jobs))
 	}
 }
 
-// TestDeleteAnotherTaskWhileDeleting reproduces the reported bug: deleting a
-// second task while the first async delete is in flight. The second D must be
-// queued for the task the user selected, the cursor must not jump, and the
-// second delete must run after the first completes.
+// TestDeleteAnotherTaskWhileDeleting: deleting a second task while the first
+// async delete is in flight. The second D must hit the task the user
+// selected, the cursor must not jump, and the second delete must run after
+// the first completes.
 func TestDeleteAnotherTaskWhileDeleting(t *testing.T) {
 	var tasks []task.Task
 	for i := 1; i <= 40; i++ {
@@ -222,15 +226,19 @@ func TestDeleteAnotherTaskWhileDeleting(t *testing.T) {
 	cursor := m.tbl.Cursor()
 	target := m.tasks[cursor].UUID
 
-	for _, k := range []string{"D", "d"} {
-		mv, _ = (&m).Update(tea.KeyPressMsg{Code: rune(k[0]), Text: k})
-		m = *mv.(*Model)
-		if m.tbl.Cursor() != cursor {
-			t.Fatalf("%s while busy moved the cursor from %d to %d", k, cursor, m.tbl.Cursor())
-		}
+	mv, queued := (&m).Update(tea.KeyPressMsg{Code: 'D', Text: "D"})
+	m = *mv.(*Model)
+	if queued != nil {
+		t.Fatal("second delete started while the first was still running")
 	}
-	if len(m.queuedActions) != 2 || m.queuedActions[0].uuid != target {
-		t.Fatalf("queue = %#v, want D then d on %s", m.queuedActions, target)
+	if m.tbl.Cursor() != cursor {
+		t.Fatalf("D while busy moved the cursor from %d to %d", cursor, m.tbl.Cursor())
+	}
+	if len(m.jobs) != 1 || m.jobs[0].uuid != target {
+		t.Fatalf("queued jobs = %d, want one delete of %s", len(m.jobs), target)
+	}
+	if m.taskByUUID(target) != nil {
+		t.Fatalf("row %s still shown while its delete is queued", target)
 	}
 
 	// First delete completes: the queued delete must start right away.
@@ -244,12 +252,8 @@ func TestDeleteAnotherTaskWhileDeleting(t *testing.T) {
 	if len(fake.statuses) != 2 || fake.statuses[0].uuid != "u1" || fake.statuses[1].uuid != target {
 		t.Fatalf("statuses = %#v, want u1 then %s deleted", fake.statuses, target)
 	}
-	// The queued d targeted the now-deleted task and is skipped.
-	if len(m.queuedActions) != 0 || m.blinkID != 0 {
-		t.Fatalf("queue = %#v blinkID = %d, want drained without blink", m.queuedActions, m.blinkID)
-	}
-	if !strings.Contains(m.statusMsg, "task is gone") {
-		t.Fatalf("statusMsg = %q, want skipped notice", m.statusMsg)
+	if len(m.jobs) != 0 || len(m.tasks) != 38 {
+		t.Fatalf("jobs = %d tasks = %d, want drained queue and 38 rows", len(m.jobs), len(m.tasks))
 	}
 }
 
@@ -335,10 +339,19 @@ func TestDeletePartialFailureRollsBackWithoutUndo(t *testing.T) {
 	if msg.err == nil {
 		t.Fatal("expected partial delete error")
 	}
-	mv, _ = (&m).Update(msg)
+	rowsWhileDeleting := len(m.tasks)
+	mv, restore := (&m).Update(msg)
 	m = *mv.(*Model)
+	// The failed delete requests the export that puts the row back.
+	if m.taskFlight != taskFlightReloading {
+		t.Fatalf("flight = %s after failed delete, want the restoring reload", m.taskFlight)
+	}
+	drainCmds(t, &m, restore)
 	if m.taskFlightActive() {
 		t.Fatalf("flight still active: %s", m.taskFlight)
+	}
+	if len(m.tasks) != rowsWhileDeleting+1 {
+		t.Fatalf("rows = %d, want the optimistically removed row restored", len(m.tasks))
 	}
 	if len(m.undoStack) != 0 {
 		t.Fatalf("undo stack = %d after failed delete", len(m.undoStack))
@@ -355,7 +368,7 @@ func TestDeletePartialFailureRollsBackWithoutUndo(t *testing.T) {
 	}
 }
 
-func TestUndoRejectedWhenBusy(t *testing.T) {
+func TestUndoQueuedWhenBusy(t *testing.T) {
 	fake := &statusRecordingTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
 			tasks: []task.Task{{ID: 1, UUID: "u1", Description: "a", Status: "pending"}},
@@ -373,13 +386,22 @@ func TestUndoRejectedWhenBusy(t *testing.T) {
 	mv, cmd := (&m).Update(tea.KeyPressMsg{Code: 'U', Text: "U"})
 	m = *mv.(*Model)
 	if cmd != nil {
-		t.Fatal("undo should be rejected while busy")
+		t.Fatal("undo must not start while another writer runs")
 	}
 	if len(m.undoStack) != 1 {
-		t.Fatal("busy undo should leave stack intact")
+		t.Fatal("queued undo should leave the stack intact until it succeeds")
 	}
-	if !strings.Contains(m.statusMsg, "Busy:") {
-		t.Fatalf("statusMsg = %q, want Busy", m.statusMsg)
+	if len(m.jobs) != 1 || strings.Contains(m.statusMsg, "Busy") {
+		t.Fatalf("queued jobs = %d status = %q, want one queued undo", len(m.jobs), m.statusMsg)
+	}
+
+	// Once the shell flight is over the undo runs and pops the stack.
+	m.endTaskFlight()
+	mv, cmd = (&m).Update(clearStatusMsg{})
+	m = *mv.(*Model)
+	drainCmds(t, &m, cmd)
+	if len(m.undoStack) != 0 || m.taskFlight != taskFlightIdle {
+		t.Fatalf("undo stack = %d flight = %s, want applied undo", len(m.undoStack), m.taskFlight)
 	}
 }
 

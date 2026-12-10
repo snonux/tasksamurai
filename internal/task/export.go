@@ -6,8 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"strings"
+	"time"
 )
 
 // LoadCompletionSources returns Taskwarrior-provided completion candidates.
@@ -57,14 +57,21 @@ func outputLines(output string) []string {
 // the JSON output into a slice of Task structs. Optional filter arguments are
 // passed directly to the `task` command before `export`.
 func Export(ctx context.Context, filters ...string) ([]Task, error) {
-	args := append(filters, "export", "rc.json.array=off")
-	cmd := exec.CommandContext(ctx, "task", args...)
-	configureCommandContext(cmd)
+	// Copy before appending so the caller's slice is never written through.
+	args := append(append([]string(nil), filters...), "export", "rc.json.array=off")
+	// Exports are logged like every other command: they are the slowest and
+	// most frequent call, so leaving them out hid the usual cause of a hang.
+	if err := logCommandStart(args); err != nil {
+		return nil, err
+	}
+	started := time.Now()
+	cmd := newTaskCommand(ctx, args)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	out, err := cmd.Output()
+	logCommandDone(args, started, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("task export: %w", ctxErr)

@@ -28,9 +28,32 @@ func (m *Model) handleEditTask() (tea.Model, tea.Cmd) {
 	if err != nil {
 		return m, nil
 	}
-	id := tsk.ID
-	m.editID = id
-	return m, m.editCmd(taskAddress(*tsk))
+	return m, m.scheduleTaskEdit(tsk.ID, taskAddress(*tsk))
+}
+
+// scheduleTaskEdit opens `task edit` for addr as a writer job. The editor is
+// a task(1) writer too, so while a mutation is still running it waits its
+// turn in the queue (normally a fraction of a second) instead of racing it.
+func (m *Model) scheduleTaskEdit(id int, addr string) tea.Cmd {
+	if strings.HasPrefix(addr, "jira:") {
+		m.statusMsg = "Jira summaries use the inline editor"
+		return nil
+	}
+	cmd, _ := m.submitTaskJob(taskJob{
+		label: "Editing…",
+		uuid:  m.uuidForAddress(addr),
+		kind:  taskFlightEditing,
+		start: func(mm *Model, _ int) tea.Cmd {
+			// editID is resolved when the editor actually opens: jobs ahead
+			// of it may have renumbered the pending IDs.
+			mm.editID = id
+			if t := mm.taskByUUID(addr); t != nil {
+				mm.editID = t.ID
+			}
+			return mm.editCmd(addr)
+		},
+	})
+	return cmd
 }
 
 func (m *Model) handleToggleStart() (tea.Model, tea.Cmd) {
@@ -47,9 +70,7 @@ func (m *Model) handleToggleStart() (tea.Model, tea.Cmd) {
 	return m, m.toggleStartTask(*tsk)
 }
 
-// toggleStartTask starts or stops tsk. It is shared by the s key and by the
-// replay of an s press queued while another Taskwarrior flight was running
-// (queuedactions.go), so both paths apply the same checks.
+// toggleStartTask starts or stops tsk.
 func (m *Model) toggleStartTask(tsk task.Task) tea.Cmd {
 	if isJiraTask(&tsk) {
 		return m.scheduleJiraTransition(&tsk, "toggle")
@@ -65,10 +86,6 @@ func (m *Model) toggleStartTask(tsk task.Task) tea.Cmd {
 	addr := taskAddress(tsk)
 	started := tsk.Start != ""
 
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return nil
-	}
 	var op mutateOp
 	label := "Starting…"
 	if started {
@@ -81,7 +98,7 @@ func (m *Model) toggleStartTask(tsk task.Task) tea.Cmd {
 			return tw.StartContext(ctx, addr)
 		}
 	}
-	return m.scheduleMutateReload(label, mutateMeta{blinkID: id}, op)
+	return m.scheduleMutateReload(label, mutateMeta{blinkID: id, addr: addr, patch: patchStart(!started)}, op)
 }
 
 func (m *Model) handleMarkDone() (tea.Model, tea.Cmd) {
@@ -98,8 +115,8 @@ func (m *Model) handleMarkDone() (tea.Model, tea.Cmd) {
 	return m, m.markTaskDone(*tsk)
 }
 
-// markTaskDone starts the done blink for tsk (the done mutation runs when the
-// blink ends). Shared by the d key and queued-action replay.
+// markTaskDone submits the done job for tsk and blinks its row; the row
+// leaves the list when the blink ends (see startBlink).
 func (m *Model) markTaskDone(tsk task.Task) tea.Cmd {
 	if isJiraTask(&tsk) {
 		return m.scheduleJiraTransition(&tsk, "done")
@@ -123,7 +140,6 @@ func (m *Model) handleDeleteTask() (tea.Model, tea.Cmd) {
 }
 
 // deleteTask schedules the async delete of tsk (and its recurring series).
-// Shared by the D key and queued-action replay.
 func (m *Model) deleteTask(tsk task.Task) tea.Cmd {
 	if strings.TrimSpace(tsk.UUID) == "" {
 		m.showError(fmt.Errorf("task %d has no UUID", tsk.ID))
@@ -440,12 +456,8 @@ func (m *Model) handleRemoveDueDate() (tea.Model, tea.Cmd) {
 	id := tsk.ID
 	addr := taskAddress(*tsk)
 
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return m, nil
-	}
 	// In Taskwarrior, passing an empty value to due: removes the due date
-	return m, m.scheduleMutateReload("Removing due…", mutateMeta{blinkID: id},
+	return m, m.scheduleMutateReload("Removing due…", mutateMeta{blinkID: id, addr: addr, patch: patchDue("")},
 		func(ctx context.Context, tw task.Taskwarrior) error {
 			return tw.SetDueDateContext(ctx, addr, "")
 		})
@@ -469,11 +481,7 @@ func (m *Model) handleRandomDueDate() (tea.Model, tea.Cmd) {
 	days := rand.Intn(31) + 7
 	due := time.Now().AddDate(0, 0, days).Format("2006-01-02")
 
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return m, nil
-	}
-	return m, m.scheduleMutateReload("Setting due…", mutateMeta{blinkID: id},
+	return m, m.scheduleMutateReload("Setting due…", mutateMeta{blinkID: id, addr: addr, patch: patchDue(due)},
 		func(ctx context.Context, tw task.Taskwarrior) error {
 			return tw.SetDueDateContext(ctx, addr, due)
 		})
@@ -606,13 +614,13 @@ func (m *Model) handleFilter() (tea.Model, tea.Cmd) {
 
 func (m *Model) handleToggleAgentFilter() (tea.Model, tea.Cmd) {
 	m.filters = toggleTagFilter(m.filters, "agent")
-	return m, m.scheduleTaskReload("Reloading…", reloadMeta{}, true)
+	return m, m.scheduleTaskReload(reloadMeta{})
 }
 
 // handleToggleTrackFilter toggles the +track/-track tag filter.
 func (m *Model) handleToggleTrackFilter() (tea.Model, tea.Cmd) {
 	m.filters = toggleTagFilter(m.filters, "track")
-	return m, m.scheduleTaskReload("Reloading…", reloadMeta{}, true)
+	return m, m.scheduleTaskReload(reloadMeta{})
 }
 
 func (m *Model) handleAddTask() (tea.Model, tea.Cmd) {
@@ -691,13 +699,13 @@ func (m *Model) handleTagToProject() (tea.Model, tea.Cmd) {
 	firstTag := tsk.Tags[0]
 	addr := taskAddress(*tsk)
 
-	if m.taskFlightBlocks() {
-		_ = m.rejectIfBusy()
-		return m, nil
-	}
 	// Set the tag as project, then remove the tag: both mutations run
 	// sequentially inside one gated Cmd.
-	return m, m.scheduleMutateReload("Converting tag…", mutateMeta{blinkID: id},
+	patch := func(t *task.Task) {
+		t.Project = firstTag
+		patchTags(nil, []string{firstTag})(t)
+	}
+	return m, m.scheduleMutateReload("Converting tag…", mutateMeta{blinkID: id, addr: addr, patch: patch},
 		func(ctx context.Context, tw task.Taskwarrior) error {
 			return tw.SetProjectContext(ctx, addr, firstTag)
 		},
@@ -843,7 +851,7 @@ func toggleTagFilter(filters []string, tag string) []string {
 
 func (m *Model) handleToggleAutoFilter() (tea.Model, tea.Cmd) {
 	m.filters = toggleTagFilter(m.filters, "auto")
-	return m, m.scheduleTaskReload("Reloading…", reloadMeta{}, true)
+	return m, m.scheduleTaskReload(reloadMeta{})
 }
 
 func (m *Model) handleJumpToFirstTask() (tea.Model, tea.Cmd) {
@@ -855,7 +863,7 @@ func (m *Model) handleJumpToFirstTask() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleRefresh() (tea.Model, tea.Cmd) {
-	return m, tea.Batch(m.scheduleTaskReload("Reloading…", reloadMeta{}, true), m.scheduleJiraReload(true), m.scheduleJiraFilters(true))
+	return m, tea.Batch(m.scheduleTaskReload(reloadMeta{}), m.scheduleJiraReload(true), m.scheduleJiraFilters(true))
 }
 
 // completedWindows is the V-key cycle: off → each of these → off.
@@ -881,7 +889,6 @@ func completedWindowIndex(window time.Duration) int {
 // alongside the pending ones, dimmed grey with a strikethrough description,
 // and sort to the bottom of the list.
 func (m *Model) handleCycleCompletedWindow() (tea.Model, tea.Cmd) {
-	prev := m.completedWindow
 	idx := completedWindowIndex(m.completedWindow)
 	if idx+1 < len(completedWindows) {
 		m.completedWindow = completedWindows[idx+1]
@@ -892,13 +899,9 @@ func (m *Model) handleCycleCompletedWindow() (tea.Model, tea.Cmd) {
 	// overwrites statusMsg with the busy label, and clearReloadingStatus
 	// only resets that label, so a message set after scheduling survives the
 	// finished reload.
-	cmd := m.scheduleTaskReload("Reloading…", reloadMeta{}, true)
-	if cmd == nil {
-		// Busy flight: the list does not reflect the new window, so roll the
-		// window back — the next press advances from the state the user saw.
-		m.completedWindow = prev
-		return m, nil
-	}
+	// A nil Cmd only means the reload is deferred behind queued writers; it
+	// still runs with the new window.
+	cmd := m.scheduleTaskReload(reloadMeta{})
 	if m.completedWindow > 0 {
 		m.statusMsg = fmt.Sprintf("Showing tasks completed within %s", CompletedWindowLabel(m.completedWindow))
 	} else {

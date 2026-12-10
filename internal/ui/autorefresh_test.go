@@ -189,7 +189,9 @@ func TestStaleAutoReloadDoesNotRescheduleLoop(t *testing.T) {
 		t.Fatalf("expected a tick command when enabling auto-refresh")
 	}
 
-	// The tick fires and arms an auto reload (snapshotting gen g).
+	// The tick fires and arms an auto reload (snapshotting gen g). A tiny
+	// interval keeps the next tick, batched with the reload, from sleeping.
+	m.autoRefreshInterval = time.Nanosecond
 	mv, reloadCmd := (&m).Update(autoRefreshMsg{gen: m.autoRefreshGen})
 	m = *mv.(*Model)
 	if reloadCmd == nil {
@@ -209,7 +211,7 @@ func TestStaleAutoReloadDoesNotRescheduleLoop(t *testing.T) {
 	}
 
 	// The stale reload finishes: it must not reschedule the loop.
-	mv, follow := (&m).Update(reloadCmd().(taskReloadDoneMsg))
+	mv, follow := (&m).Update(cmdMsg[taskReloadDoneMsg](t, reloadCmd))
 	m = *mv.(*Model)
 	if follow != nil {
 		t.Fatalf("stale auto reload rescheduled the loop; duplicate chains would double the refresh rate")

@@ -12,15 +12,15 @@ import (
 )
 
 // commitFunc performs the Enter action for a text input mode. It returns the
-// tea.Cmd that runs the mutation+reload asynchronously, or an error (which
-// keeps the input mode open and shows the error via showErrorTimed). While a
-// Taskwarrior flight is active, commits return m.busyCommitErr() so the user
-// keeps their input instead of losing it to a Busy reject.
+// tea.Cmd that runs the mutation asynchronously, or an error (which keeps the
+// input mode open and shows the error via showErrorTimed). A commit made
+// while another Taskwarrior writer is running is queued behind it, so the
+// input always closes at once.
 type commitFunc func(value string) (tea.Cmd, error)
 
 // handleTextInput provides generic text input handling for all input modes.
-// Enter schedules the commit Cmd and exits the mode immediately; the result
-// (blink, error) is applied by the *DoneMsg handler.
+// Enter schedules the commit Cmd and exits the mode immediately; an error is
+// reported later by the *DoneMsg handler.
 func (m *Model) handleTextInput(msg tea.KeyPressMsg, input *textinput.Model, onEnter commitFunc, onExit func()) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter":
@@ -66,9 +66,6 @@ func (m *Model) handleAnnotationMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if policy.route == routeJira {
 			return m.scheduleJiraComment(value)
 		}
-		if m.taskFlightBlocks() {
-			return nil, m.busyCommitErr()
-		}
 		addr := m.annotateAddr
 		replace := m.replaceAnnotations
 		var op mutateOp
@@ -87,6 +84,7 @@ func (m *Model) handleAnnotationMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			blinkID = m.annotateID
 		}
 		meta := mutateMeta{blinkID: blinkID}
+		meta.addr, meta.patch = addr, patchAnnotations(value, replace)
 		meta.restoreInput = func(mm *Model) {
 			mm.annotating = true
 			mm.replaceAnnotations = replace
@@ -116,11 +114,9 @@ func (m *Model) handleDescriptionMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 		if strings.HasPrefix(m.descAddr, "jira:") {
 			return m.scheduleJiraField(m.descAddr, "summary", value)
 		}
-		if m.taskFlightBlocks() {
-			return nil, m.busyCommitErr()
-		}
 		addr := m.descAddr
 		meta := mutateMeta{blinkID: m.descID}
+		meta.addr, meta.patch = addr, func(t *task.Task) { t.Description = value }
 		meta.restoreInput = func(mm *Model) {
 			mm.descEditing = true
 			mm.descInput.SetValue(value)
@@ -174,9 +170,6 @@ func (m *Model) handleTagsMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m.scheduleJiraField(m.tagsAddr, "labels", labels)
 		}
-		if m.taskFlightBlocks() {
-			return nil, m.busyCommitErr()
-		}
 		addr := m.tagsAddr
 		var ops []mutateOp
 		if len(adds) > 0 {
@@ -196,6 +189,7 @@ func (m *Model) handleTagsMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			// In detail view, blink the tags field
 			meta = mutateMeta{detailBlink: true, detailField: 4} // Tags is field index 4
 		}
+		meta.addr, meta.patch = addr, patchTags(adds, removes)
 		meta.restoreInput = func(mm *Model) {
 			mm.tagsEditing = true
 			mm.tagsInput.SetValue(value)
@@ -224,10 +218,6 @@ func (m *Model) handleDueEditMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	switch msg.String() {
 	case "enter":
-		if m.taskFlightBlocks() {
-			_ = m.rejectIfBusy()
-			return m, nil
-		}
 		// In Taskwarrior, an empty due value would remove the date; the
 		// picker always commits a concrete date here.
 		due := m.dueDate.Format("2006-01-02")
@@ -238,6 +228,7 @@ func (m *Model) handleDueEditMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			meta = mutateMeta{detailBlink: true, detailField: 5} // Due is field index 5
 		}
 		m.dueEditing = false
+		meta.addr, meta.patch = addr, patchDue(due)
 		meta.restoreInput = func(mm *Model) {
 			mm.dueEditing = true
 			mm.updateTableHeight()
@@ -282,9 +273,6 @@ func (m *Model) handleRecurrenceMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if err := validateRecurrence(value); err != nil {
 			return nil, err
 		}
-		if m.taskFlightBlocks() {
-			return nil, m.busyCommitErr()
-		}
 		series, root, addr := m.recurSeries, m.recurRoot, m.recurAddr
 		var op mutateOp
 		if series {
@@ -299,6 +287,7 @@ func (m *Model) handleRecurrenceMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// The detail-vs-row blink decision needs the reloaded task data, so it
 		// is made in handleMutateReloadDone via detailBlinkIfRecur.
 		meta := mutateMeta{blinkID: m.recurID, detailBlinkIfRecur: m.showTaskDetail}
+		meta.addr, meta.patch = addr, func(t *task.Task) { t.Recur = value }
 		meta.restoreInput = func(mm *Model) {
 			mm.recurEditing = true
 			mm.recurSeries = series
@@ -323,15 +312,13 @@ func (m *Model) handleProjectMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	onEnter := func(value string) (tea.Cmd, error) {
-		if m.taskFlightBlocks() {
-			return nil, m.busyCommitErr()
-		}
 		addr := m.projAddr
 		meta := mutateMeta{blinkID: m.projID}
 		if m.showTaskDetail {
 			// In detail view, blink the project field
 			meta = mutateMeta{detailBlink: true, detailField: fieldProject}
 		}
+		meta.addr, meta.patch = addr, func(t *task.Task) { t.Project = value }
 		meta.restoreInput = func(mm *Model) {
 			mm.projEditing = true
 			mm.projInput.SetValue(value)
@@ -371,10 +358,6 @@ func (m *Model) handlePriorityMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.updateTableHeight()
 			return m, cmd
 		}
-		if m.taskFlightBlocks() {
-			_ = m.rejectIfBusy()
-			return m, nil
-		}
 		addr := m.priorityAddr
 		meta := mutateMeta{blinkID: m.priorityID}
 		if m.showTaskDetail {
@@ -382,6 +365,7 @@ func (m *Model) handlePriorityMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			meta = mutateMeta{detailBlink: true, detailField: 3} // Priority is field index 3
 		}
 		m.prioritySelecting = false
+		meta.addr, meta.patch = addr, func(t *task.Task) { t.Priority = priority }
 		meta.restoreInput = func(mm *Model) {
 			mm.prioritySelecting = true
 			mm.updateTableHeight()
@@ -425,16 +409,13 @@ func (m *Model) handleFilterMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if err != nil {
 			return nil, err
 		}
-		if m.taskFlightBlocks() {
-			return nil, m.busyCommitErr()
-		}
 		prev := append([]string(nil), m.filters...)
 		m.filters = fields
-		return m.scheduleTaskReload("Reloading…", reloadMeta{
+		return m.scheduleTaskReload(reloadMeta{
 			reason:         reloadReasonFilter,
 			restoreFilters: true,
 			prevFilters:    prev,
-		}, true), nil
+		}), nil
 	}
 
 	return m.handleTextInput(msg, &m.filterInput, onEnter, onExit)
@@ -444,18 +425,10 @@ func (m *Model) handleFilterMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *Model) handleAddTaskMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter":
-		if m.taskFlightBlocks() {
-			_ = m.rejectIfBusy()
-			return m, nil
-		}
-		oldIDs := make(map[int]struct{}, len(m.tasks))
-		for _, tsk := range m.tasks {
-			oldIDs[tsk.ID] = struct{}{}
-		}
 		value := m.addInput.Value()
 		m.addingTask = false
 		m.addInput.Blur()
-		meta := mutateMeta{selectNewTask: true, oldIDs: oldIDs}
+		meta := mutateMeta{selectNewTask: true}
 		meta.restoreInput = func(mm *Model) {
 			mm.addingTask = true
 			mm.addInput.SetValue(value)
@@ -507,11 +480,13 @@ func (m *Model) handleSearchMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.searching = false
 		m.searchInput.Blur()
 		m.updateTableHeight()
-		cmd := m.scheduleTaskReload("Reloading…", reloadMeta{reason: reloadReasonSearch}, true)
+		// Matches and highlights are derived from the rows in memory, so a
+		// search never needs task(1) and is instant.
+		m.applySearchLocally()
 		if invalidMsg != "" {
 			m.statusMsg = invalidMsg
 		}
-		return m, cmd
+		return m, nil
 
 	case "esc":
 		m.searching = false

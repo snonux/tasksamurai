@@ -102,7 +102,9 @@ func TestHandleRefreshSchedulesAsyncReload(t *testing.T) {
 	}
 }
 
-func TestRefreshRejectedWhenBusy(t *testing.T) {
+// A refresh requested while a writer runs is not rejected: it is owed and
+// starts as soon as the writer is done.
+func TestRefreshDeferredWhileWriterBusy(t *testing.T) {
 	fake := &countingExportTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
 			tasks: []task.Task{{ID: 1, UUID: "u1", Description: "a", Status: "pending"}},
@@ -120,13 +122,21 @@ func TestRefreshRejectedWhenBusy(t *testing.T) {
 	mv, cmd := (&m).Update(tea.KeyPressMsg{Code: ' ', Text: " "})
 	m = *mv.(*Model)
 	if cmd != nil {
-		t.Fatal("space should not start reload while busy")
+		t.Fatal("space should not start reload while a writer runs")
 	}
 	if fake.exports != baseline {
-		t.Fatal("busy refresh exported")
+		t.Fatal("deferred refresh exported")
 	}
-	if !strings.Contains(m.statusMsg, "Busy:") {
-		t.Fatalf("statusMsg = %q, want Busy", m.statusMsg)
+	if !m.reloadWanted || strings.Contains(m.statusMsg, "Busy") {
+		t.Fatalf("reloadWanted = %v statusMsg = %q, want an owed reload and no Busy", m.reloadWanted, m.statusMsg)
+	}
+
+	m.endTaskFlight()
+	mv, cmd = (&m).Update(clearStatusMsg{})
+	m = *mv.(*Model)
+	drainCmds(t, &m, cmd)
+	if fake.exports != baseline+1 || m.reloadWanted {
+		t.Fatalf("exports = %d wanted = %v, want the owed reload to have run once", fake.exports-baseline, m.reloadWanted)
 	}
 }
 
@@ -382,7 +392,9 @@ func TestAgentToggleSchedulesAsyncReload(t *testing.T) {
 	}
 }
 
-func TestSearchApplyAndClearAreAsync(t *testing.T) {
+// Search highlights and matches are derived from the rows in memory, so
+// applying and clearing a search never runs task(1).
+func TestSearchApplyAndClearNeedNoExport(t *testing.T) {
 	fake := &countingExportTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
 			tasks: []task.Task{
@@ -407,20 +419,12 @@ func TestSearchApplyAndClearAreAsync(t *testing.T) {
 	}
 	mv, cmd := (&m).Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = *mv.(*Model)
-	if cmd == nil {
-		t.Fatal("search apply should schedule reload")
-	}
-	if fake.exports != baseline {
-		t.Fatal("search apply exported synchronously")
+	if cmd != nil || m.taskFlightActive() {
+		t.Fatal("search apply scheduled Taskwarrior work")
 	}
 	if m.searching {
-		t.Fatal("search input should close before reload completes")
+		t.Fatal("search input should close on Enter")
 	}
-
-	msg := cmd()
-	done := msg.(taskReloadDoneMsg)
-	mv, _ = (&m).Update(done)
-	m = *mv.(*Model)
 	if m.searchRegex == nil {
 		t.Fatal("search regex not set")
 	}
@@ -428,17 +432,13 @@ func TestSearchApplyAndClearAreAsync(t *testing.T) {
 		t.Fatalf("cursor after search = %d, want 1 (beta)", m.tbl.Cursor())
 	}
 
-	baseline = fake.exports
 	mv, cmd = (&m).Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = *mv.(*Model)
-	if m.searchRegex != nil {
-		t.Fatal("esc should clear search regex immediately")
+	if m.searchRegex != nil || len(m.searchMatches) != 0 {
+		t.Fatal("esc should clear the search at once")
 	}
-	if cmd == nil {
-		t.Fatal("search clear should schedule reload")
-	}
-	if fake.exports != baseline {
-		t.Fatal("search clear exported synchronously")
+	if cmd != nil || fake.exports != baseline {
+		t.Fatalf("search ran task(1): exports %d -> %d", baseline, fake.exports)
 	}
 }
 
@@ -468,7 +468,9 @@ func TestManualRefreshDoesNotArmAutoRefreshTick(t *testing.T) {
 	}
 }
 
-func TestAutoRefreshReloadReschedulesTick(t *testing.T) {
+// The next tick is scheduled together with the reload, not by its result: a
+// reload can be cancelled by a writer, and the loop must survive that.
+func TestAutoRefreshTickIsIndependentOfReload(t *testing.T) {
 	fake := &countingExportTaskwarrior{
 		fakeTaskwarrior: fakeTaskwarrior{
 			tasks: []task.Task{{ID: 1, UUID: "u1", Description: "a", Status: "pending"}},
@@ -488,21 +490,14 @@ func TestAutoRefreshReloadReschedulesTick(t *testing.T) {
 	if fake.exports != baseline {
 		t.Fatal("auto-refresh exported synchronously")
 	}
-	if cmd == nil {
-		t.Fatal("expected reload cmd")
-	}
-	mv, follow := (&m).Update(cmd().(taskReloadDoneMsg))
-	m = *mv.(*Model)
-	if follow == nil {
-		t.Fatal("auto-refresh reload should reschedule the tick")
-	}
-	msg := follow()
-	got, ok := msg.(autoRefreshMsg)
-	if !ok {
-		t.Fatalf("follow-up = %T, want autoRefreshMsg", msg)
-	}
-	if got.gen != 4 {
+	msgs := runCmdMsgs(cmd)
+	if got := pickMsg[autoRefreshMsg](t, msgs); got.gen != 4 {
 		t.Fatalf("tick gen = %d, want 4", got.gen)
+	}
+	mv, follow := (&m).Update(pickMsg[taskReloadDoneMsg](t, msgs))
+	m = *mv.(*Model)
+	if follow != nil {
+		t.Fatal("finished auto reload scheduled a second tick chain")
 	}
 }
 
@@ -523,13 +518,14 @@ func TestAutoRefreshErrorKeepsLoopAlive(t *testing.T) {
 
 	mv, cmd := (&m).Update(autoRefreshMsg{gen: 2})
 	m = *mv.(*Model)
-	if cmd == nil {
-		t.Fatal("expected reload cmd")
+	msgs := runCmdMsgs(cmd)
+	if got := pickMsg[autoRefreshMsg](t, msgs); got.gen != 2 {
+		t.Fatalf("tick gen = %d, want 2: the loop must not depend on the export", got.gen)
 	}
-	mv, follow := (&m).Update(cmd().(taskReloadDoneMsg))
+	mv, _ = (&m).Update(pickMsg[taskReloadDoneMsg](t, msgs))
 	m = *mv.(*Model)
-	if follow == nil {
-		t.Fatal("auto-refresh should keep ticking after export error")
+	if m.taskFlightActive() || !strings.Contains(m.statusMsg, "export boom") {
+		t.Fatalf("flight = %s statusMsg = %q, want the error shown and the gate free", m.taskFlight, m.statusMsg)
 	}
 }
 

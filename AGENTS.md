@@ -67,7 +67,8 @@ gofmt/goimports, and run errcheck. The local full reference, when available, is
   handles inputs, and `detail_handlers.go` handles detail fields.
 - `internal/ui/asyncreload.go`, `asyncmutate.go`, `asyncdelete.go` and
   `taskflight.go`: the Taskwarrior single-flight pipelines. `queuedactions.go`
-  queues D/d/s pressed while busy (by UUID) and replays them when idle.
+  queues every writer submitted while another runs and starts it when the
+  gate is free; `optimistic.go` shows the change before it is written.
 - `internal/ui/jirareload.go`, `jiradetail.go`, `jiramutation.go`, `jirafields.go`
   and `jirafilters.go`: independent Jira caches, requests and completion messages.
   `jirasource.go` owns consumer interfaces; `jiraguard.go` owns routing policy.
@@ -84,6 +85,15 @@ epochs distinguish A→B→A selection changes during writes.
 
 ## Important invariants
 
+- Never make the user wait for `task`. Writers queue behind the single-flight
+  gate (`submitTaskJob`); no key is rejected as busy and a blink never blocks
+  keys. Queued jobs address tasks by UUID, never by numeric ID.
+- Mutation Cmds do not export. The confirming reload is owed to the queue
+  (`wantReload`) and is applied only when no writer is running or queued; that
+  is what makes replacing the optimistic task list safe. A failed job must
+  request it.
+- Reads yield to writes: a writer cancels a running reload, which is re-run
+  afterwards. Do not tie other loops (auto-refresh) to a reload completing.
 - Jira identity is the `jira:KEY` UUID prefix. Numeric display IDs are synthetic,
   unique and stable for a Jira session; never send them or Jira UUIDs to `task`.
   `IDText` supplies issue keys in all views, including completed issues.

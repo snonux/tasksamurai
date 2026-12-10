@@ -130,6 +130,11 @@ func (m *Model) visibleStatusMsg() string {
 	if m.openPick.active() {
 		return openPickPrompt(m.openPick.targets)
 	}
+	if n := m.unwrittenChanges(); n > 0 {
+		// Always visible while Taskwarrior is behind, whatever else the
+		// status line says: the screen is ahead of the database.
+		return strings.TrimSpace(fmt.Sprintf("[writing %d] %s", n, m.statusMsg))
+	}
 	return m.statusMsg
 }
 

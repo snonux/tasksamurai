@@ -170,21 +170,24 @@ func (m *Model) handleShellMode(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
-		if m.rejectIfBusy() {
-			return m, nil
-		}
-		if !m.beginTaskFlight(taskFlightShell, "Running task…") {
-			m.statusMsg = "Busy: could not start shell command"
-			return m, nil
-		}
-
+		// The command is a writer job: behind a running writer it waits in
+		// the queue while the prompt closes at once.
 		selectedID := m.shellSelectedTaskID()
+		cmd, ok := m.submitTaskJob(taskJob{
+			label: "Running task…",
+			kind:  taskFlightShell,
+			start: func(mm *Model, gen int) tea.Cmd {
+				return shellRunCmd(mm.shellCommandContext(), mm.taskwarriorClient(), line, selectedID, gen)
+			},
+		})
+		if !ok {
+			return m, nil
+		}
 		m.shellHistory = append(m.shellHistory, line)
 		m.shellActive = false
 		m.shellInput.Blur()
 		m.updateTableHeight()
-		gen := m.taskOpGen
-		return m, shellRunCmd(m.shellCommandContext(), m.taskwarriorClient(), line, selectedID, gen)
+		return m, cmd
 	case "esc":
 		m.shellActive = false
 		m.shellInput.Blur()
@@ -214,16 +217,17 @@ func (m *Model) handleShellDone(msg shellDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.endTaskFlight()
-	meta := reloadMeta{
+	// A failing `:` command is reported through its output below; it is not
+	// a failed job in the queue's sense (nothing optimistic to roll back).
+	m.finishTaskJob(nil)
+	// The reload shows the command's output once the list is fresh. Behind
+	// queued writers it is deferred until they are done.
+	return m, m.scheduleTaskReload(reloadMeta{
 		reason:      reloadReasonShell,
 		selectedID:  msg.selectedID,
 		shellResult: msg.result,
 		shellErr:    msg.err,
-	}
-	if cmd := m.scheduleTaskReload("Reloading…", meta, true); cmd != nil {
-		return m, cmd
-	}
-	return m.finishShellReload(meta)
+	})
 }
 
 func (m *Model) handleShellCompletion(msg shellCompletionMsg) (tea.Model, tea.Cmd) {

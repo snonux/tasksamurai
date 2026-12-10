@@ -17,7 +17,6 @@ const (
 	reloadReasonPlain reloadReason = iota
 	reloadReasonShell
 	reloadReasonEdit
-	reloadReasonSearch
 	reloadReasonAuto
 	reloadReasonFilter
 )
@@ -59,6 +58,9 @@ type reloadMeta struct {
 	// rejects a newly applied filter expression (see handleFilterMode).
 	restoreFilters bool
 	prevFilters    []string
+	// quiet suppresses the "Reloading…" status for exports the user did not
+	// ask for: the one that confirms finished writes.
+	quiet bool
 	// autoRefreshGen snapshots the auto-refresh generation at schedule time
 	// for reloadReasonAuto so a stale reload never reschedules the loop
 	// after Z enabled/advanced it mid-flight.
@@ -109,30 +111,69 @@ func statusFilter(completedWindow time.Duration) string {
 		cutoff.Format("2006-01-02T15:04:05"))
 }
 
-// scheduleTaskReload arms a reloading flight and returns an export Cmd.
-// When reportBusy is true and another blocking flight is active, the status
-// line shows Busy and no Cmd is returned.
-func (m *Model) scheduleTaskReload(label string, meta reloadMeta, reportBusy bool) tea.Cmd {
-	if m.taskFlightBlocks() {
-		if reportBusy {
-			_ = m.rejectIfBusy()
+// wantReload records that an export is owed and what should follow it. Only
+// one reload is ever owed; a request with follow-up work (shell output, edit
+// blink, filter rollback) replaces a plain one, never the other way round.
+// The output of an owed shell reload that is being replaced is shown now, so
+// two `:` commands in a row cannot lose the first one's output.
+func (m *Model) wantReload(meta reloadMeta) {
+	if m.reloadWanted {
+		old := m.reloadWantedMeta
+		plain := meta.reason == reloadReasonPlain || meta.reason == reloadReasonAuto
+		oldPlain := old.reason == reloadReasonPlain || old.reason == reloadReasonAuto
+		if plain && !oldPlain {
+			return
 		}
+		if old.reason == reloadReasonShell && !plain {
+			_, _ = m.finishShellReload(old)
+		}
+	}
+	m.reloadWanted = true
+	m.reloadWantedMeta = meta
+}
+
+// startWantedReload runs the owed export when no writer holds the gate. It
+// returns nil while writers are running or queued; drainTaskJobs calls it
+// again once they are done.
+func (m *Model) startWantedReload() tea.Cmd {
+	if !m.reloadWanted || m.unwrittenChanges() > 0 || m.taskFlight == taskFlightReloading {
 		return nil
+	}
+	meta := m.reloadWantedMeta
+	label := "Reloading…"
+	if meta.quiet {
+		// The export that confirms a write must not replace the status line
+		// the write itself left behind ("Deleted task", an error, ...).
+		label = ""
 	}
 	if !m.beginTaskFlight(taskFlightReloading, label) {
-		if reportBusy {
-			m.statusMsg = "Busy: could not start reload"
-		}
 		return nil
 	}
+	m.reloadWanted = false
+	m.reloadWantedMeta = reloadMeta{}
 	m.initTaskContext()
-	gen := m.taskOpGen
 	if meta.reason == reloadReasonAuto {
 		meta.autoRefreshGen = m.autoRefreshGen
 	}
-	tw := m.taskwarriorClient()
-	snap := m.captureReloadSnapshot()
-	return taskReloadCmd(m.taskContext, tw, snap, gen, meta)
+	m.reloadInFlightMeta = meta
+	return taskReloadCmd(m.taskContext, m.taskwarriorClient(), m.captureReloadSnapshot(), m.taskOpGen, meta)
+}
+
+// scheduleTaskReload requests an export and starts it when the gate allows.
+// It never rejects: behind running or queued writers the reload is deferred
+// until they finish (one export covers all of them), and a reload that is
+// already running is cancelled and replaced so the newest request (for
+// example a changed filter) wins. Auto-refresh does not replace a running
+// reload; the data it wanted is already on its way.
+func (m *Model) scheduleTaskReload(meta reloadMeta) tea.Cmd {
+	if m.taskFlight == taskFlightReloading {
+		if meta.reason == reloadReasonAuto {
+			return nil
+		}
+		m.supersedeReload()
+	}
+	m.wantReload(meta)
+	return m.startWantedReload()
 }
 
 func (m *Model) handleTaskReloadDone(msg taskReloadDoneMsg) (tea.Model, tea.Cmd) {
@@ -140,7 +181,9 @@ func (m *Model) handleTaskReloadDone(msg taskReloadDoneMsg) (tea.Model, tea.Cmd)
 		return m, nil
 	}
 	m.endTaskFlight()
+	m.reloadInFlightMeta = reloadMeta{}
 	if msg.err != nil {
+		m.clearReloadingStatus()
 		if msg.meta.restoreFilters {
 			// Roll the filters back so the UI never shows an unexplained
 			// empty list after a rejected filter expression.
@@ -149,46 +192,26 @@ func (m *Model) handleTaskReloadDone(msg taskReloadDoneMsg) (tea.Model, tea.Cmd)
 			return m, nil
 		}
 		m.showError(fmt.Errorf("reloading tasks: %w", msg.err))
-		if msg.meta.reason == reloadReasonAuto {
-			return m, m.maybeAutoRefreshTick(msg.meta.autoRefreshGen)
-		}
 		return m, nil
 	}
 
 	data := msg.data
 	m.processTasks(&data)
 	m.renderTasks(data)
+	m.initialLoadPending = false
+	added := m.selectAddedTask()
 
+	var model tea.Model = m
+	var cmd tea.Cmd
 	switch msg.meta.reason {
 	case reloadReasonShell:
-		return m.finishShellReload(msg.meta)
+		model, cmd = m.finishShellReload(msg.meta)
 	case reloadReasonEdit:
-		return m.finishEditReload(msg.meta)
-	case reloadReasonSearch:
-		return m.finishSearchReload()
-	case reloadReasonAuto:
-		m.clearReloadingStatus()
-		return m, m.maybeAutoRefreshTick(msg.meta.autoRefreshGen)
+		model, cmd = m.finishEditReload(msg.meta)
 	default:
 		m.clearReloadingStatus()
-		return m, nil
 	}
-}
-
-// maybeAutoRefreshTick reschedules the auto-refresh loop after a finished
-// auto reload. It only fires when the finished reload belonged to the current
-// generation: Z may have enabled/advanced the cycle while the reload was in
-// flight, and rescheduling from a stale generation would create a second
-// permanent reload chain.
-func (m *Model) maybeAutoRefreshTick(fromGen int) tea.Cmd {
-	if !m.autoRefresh || fromGen != m.autoRefreshGen {
-		return nil
-	}
-	interval := m.autoRefreshInterval
-	if interval <= 0 {
-		interval = autoRefreshDefaultInterval
-	}
-	return autoRefreshCmd(interval, m.autoRefreshGen)
+	return model, tea.Batch(cmd, added)
 }
 
 func (m *Model) finishShellReload(meta reloadMeta) (tea.Model, tea.Cmd) {
@@ -217,18 +240,20 @@ func (m *Model) finishEditReload(meta reloadMeta) (tea.Model, tea.Cmd) {
 	return m, m.startBlink(id, false)
 }
 
-func (m *Model) finishSearchReload() (tea.Model, tea.Cmd) {
+// applySearchLocally re-renders the rows for the current search regex (nil
+// clears the highlights) and moves the cursor to the first match.
+func (m *Model) applySearchLocally() {
+	m.rerenderLocal()
 	m.updateTableHeight()
-	if len(m.searchMatches) > 0 {
-		match := m.searchMatches[m.searchIndex]
-		prevRow := m.tbl.Cursor()
-		prevCol := m.tbl.ColumnCursor()
-		m.tbl.SetCursor(match.row)
-		m.tbl.SetColumnCursor(match.col)
-		m.updateSelectionHighlight(prevRow, m.tbl.Cursor(), prevCol, m.tbl.ColumnCursor())
+	if len(m.searchMatches) == 0 {
+		return
 	}
-	m.clearReloadingStatus()
-	return m, nil
+	match := m.searchMatches[m.searchIndex]
+	prevRow := m.tbl.Cursor()
+	prevCol := m.tbl.ColumnCursor()
+	m.tbl.SetCursor(match.row)
+	m.tbl.SetColumnCursor(match.col)
+	m.updateSelectionHighlight(prevRow, m.tbl.Cursor(), prevCol, m.tbl.ColumnCursor())
 }
 
 func (m *Model) captureReloadSnapshot() reloadSnapshot {
@@ -240,7 +265,7 @@ func (m *Model) captureReloadSnapshot() reloadSnapshot {
 }
 
 func (m *Model) clearReloadingStatus() {
-	if m.statusMsg == "Reloading…" {
+	if m.statusMsg == "Reloading…" || m.statusMsg == "Loading tasks…" {
 		m.statusMsg = ""
 	}
 }
