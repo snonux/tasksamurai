@@ -316,6 +316,13 @@ type Model struct {
 	filters []string
 	tasks   []task.Task
 	twTasks []task.Task
+	// incompleteUUIDs indexes the UUIDs of every not-yet-done task in
+	// the loaded list; a task whose depends list names one of them is
+	// blocked and renders in italics (see isBlockedTask).
+	incompleteUUIDs map[string]bool
+	// italicSupported reports whether the terminal advertises an italic
+	// mode (terminfo sitm); blocked rows only render cursive when it does.
+	italicSupported bool
 	// ultraHeights caches rendered ultra card heights (ultraCardHeight).
 	ultraHeights map[ultraHeightKey]int
 	jira         jiraState
@@ -726,7 +733,7 @@ func NewWithTaskwarrior(filters []string, browserCmd string, tw task.Taskwarrior
 	if isNilTaskwarrior(tw) {
 		return Model{}, errors.New("taskwarrior client is nil")
 	}
-	m := Model{filters: filters, browserCmd: browserCmd, taskwarrior: tw, blinkState: blinkState{blinkEnabled: true}}
+	m := Model{filters: filters, browserCmd: browserCmd, taskwarrior: tw, blinkState: blinkState{blinkEnabled: true}, italicSupported: detectItalicSupport()}
 	m.initTaskContext()
 	for _, option := range options {
 		if option != nil {
@@ -835,6 +842,7 @@ func (m *Model) processTasks(data *reloadData) {
 	}
 	data.tasks = m.mergeJiraRows(data.tasks)
 	m.tasks = data.tasks
+	m.incompleteUUIDs = incompleteDependencyUUIDs(m.tasks)
 	m.ultraHeights = nil
 	assignCompletedDisplayIDs(m.tasks)
 	m.reconcileRowBlink()
@@ -882,6 +890,39 @@ func assignCompletedDisplayIDs(tasks []task.Task) {
 			next--
 		}
 	}
+}
+
+// incompleteDependencyUUIDs indexes the UUIDs of every task in tasks that is
+// not done yet (pending, waiting, recurring). A task depending on one of
+// them is blocked; completed and deleted dependencies never block.
+func incompleteDependencyUUIDs(tasks []task.Task) map[string]bool {
+	var pendingUUIDs map[string]bool
+	for _, t := range tasks {
+		if t.Status == "completed" || t.Status == "deleted" {
+			continue
+		}
+		if pendingUUIDs == nil {
+			pendingUUIDs = make(map[string]bool, len(tasks))
+		}
+		pendingUUIDs[t.UUID] = true
+	}
+	return pendingUUIDs
+}
+
+// isBlockedTask reports whether t depends on another task in the loaded list
+// that is not done yet. Dependencies outside the loaded list (filtered out, or
+// completed while the completed window hides them) never block a row, so the
+// indicator can only clear, never stick, as work finishes.
+func (m *Model) isBlockedTask(t task.Task) bool {
+	if len(t.Depends) == 0 || t.Status == "completed" || t.Status == "deleted" {
+		return false
+	}
+	for _, dep := range t.Depends {
+		if m.incompleteUUIDs[dep] {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) renderTasks(data reloadData) {
@@ -1675,6 +1716,14 @@ func (m *Model) taskToRowSearch(t task.Task, re *regexp.Regexp, styles atable.St
 		rowStyle = rowStyle.Foreground(lipgloss.Color(m.theme.CompletedFG))
 	} else if t.Start != "" {
 		rowStyle = rowStyle.Background(lipgloss.Color(m.theme.StartBG))
+	}
+	if m.italicSupported && m.isBlockedTask(t) {
+		// Blocked-task indicator: the whole row renders in italics (cursive)
+		// so tasks waiting on an unfinished dependency read at a glance as
+		// "on hold" next to actionable ones. Only applied when the terminal
+		// advertised an italic mode, so plain terminals never see raw
+		// escape sequences.
+		rowStyle = rowStyle.Italic(true)
 	}
 	if t.ID == m.blinkID && m.blinkOn {
 		rowStyle = rowStyle.Reverse(true)

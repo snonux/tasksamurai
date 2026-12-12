@@ -36,6 +36,9 @@ type Task struct {
 	RType       string       `json:"rtype"`
 	Urgency     float64      `json:"urgency"`
 	Annotations []Annotation `json:"annotations"`
+	// Depends lists the UUIDs of the tasks this task depends on; a
+	// dependency that is not done yet blocks the task.
+	Depends []string `json:"depends,omitempty"`
 }
 
 // RunResult contains the captured output from a task command invocation.

@@ -79,6 +79,9 @@ through off → 1 day → 4h → 1h → off: each setting additionally shows tas
 completed within that timeframe before now, dimmed grey with a struck-through
 description, sorted to the bottom of the list. Completed Taskwarrior rows
 show `✓`; completed Jira rows keep their issue key.
+A task that depends on another task which is not done yet is blocked:
+its row renders in italics (cursive) when the terminal advertises italic
+support, so waiting work reads at a glance next to actionable one.
 The current window shows up in the top status line as `completed: on (1d)`.
 All of these are also listed on the in-app help screen
 (`H`).
