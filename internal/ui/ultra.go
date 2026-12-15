@@ -117,6 +117,7 @@ func (m *Model) ultraHelpSections() []uihelp.Section {
 				{Key: m.agentFilterHotkeyLabel(), Desc: "toggle +agent/-agent filter"},
 				{Key: m.configuredHotkeys().Auto, Desc: "toggle +auto/-auto filter"},
 				{Key: m.configuredHotkeys().Track, Desc: "toggle +track/-track filter"},
+				{Key: m.configuredHotkeys().Blocked, Desc: "cycle blocked filter: +BLOCKED → -BLOCKED → off"},
 				{Key: m.configuredHotkeys().Source, Desc: "cycle sources: tw/both/jira"},
 				{Key: "f", Desc: "change filter"},
 				{Key: "F", Desc: "select Jira filter"},

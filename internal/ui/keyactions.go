@@ -854,6 +854,55 @@ func (m *Model) handleToggleAutoFilter() (tea.Model, tea.Cmd) {
 	return m, m.scheduleTaskReload(reloadMeta{})
 }
 
+// handleToggleBlockedFilter cycles the blocked-task filter off → +BLOCKED →
+// -BLOCKED → off. BLOCKED is a Taskwarrior virtual tag: +BLOCKED lists only
+// tasks waiting behind an unfinished dependency, -BLOCKED hides them. The
+// filter applies to Taskwarrior rows only and preserves other filters.
+func (m *Model) handleToggleBlockedFilter() (tea.Model, tea.Cmd) {
+	m.filters = cycleBlockedFilter(m.filters)
+	// Schedule first, then set the status message: beginTaskFlight
+	// overwrites statusMsg with the busy label, and clearReloadingStatus
+	// only resets that label, so a message set after scheduling survives the
+	// finished reload.
+	cmd := m.scheduleTaskReload(reloadMeta{})
+	switch blockedFilterState(m.filters) {
+	case "+BLOCKED":
+		m.statusMsg = "Showing blocked tasks only"
+	case "-BLOCKED":
+		m.statusMsg = "Blocked tasks hidden"
+	default:
+		m.statusMsg = "Blocked filter off"
+	}
+	return m, cmd
+}
+
+// cycleBlockedFilter advances the off → +BLOCKED → -BLOCKED → off cycle,
+// preserving all other filters. The returned slice never aliases filters.
+func cycleBlockedFilter(filters []string) []string {
+	out := append([]string(nil), filters...)
+	for i, filter := range out {
+		switch filter {
+		case "+BLOCKED":
+			out[i] = "-BLOCKED"
+			return out
+		case "-BLOCKED":
+			return append(out[:i], out[i+1:]...)
+		}
+	}
+	return append(out, "+BLOCKED")
+}
+
+// blockedFilterState reports which leg of the blocked cycle the filters are
+// on: "+BLOCKED", "-BLOCKED" or "" when the filter is off.
+func blockedFilterState(filters []string) string {
+	for _, filter := range filters {
+		if filter == "+BLOCKED" || filter == "-BLOCKED" {
+			return filter
+		}
+	}
+	return ""
+}
+
 func (m *Model) handleJumpToFirstTask() (tea.Model, tea.Cmd) {
 	if m.showUltra {
 		m.ultraGoHome()

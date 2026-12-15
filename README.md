@@ -25,11 +25,16 @@ press adds the positive filter. Each later press switches between including
 and excluding that tag, preserving other filters. These filters apply to
 Taskwarrior rows; `F` selects the Jira query.
 
+Press `7` to cycle the blocked-task filter: `+BLOCKED` lists only tasks that
+wait behind an unfinished dependency, `-BLOCKED` hides them, and the third
+press removes the filter again. Like the tag toggles it preserves other
+filters and applies to Taskwarrior rows only.
+
 Press `6` in table or ultra mode to cycle source views: Taskwarrior only (`tw`) →
 both → Jira only (`jira`). This uses cached rows; Jira must be enabled.
 
 The number-key actions are configurable with the flags below. Any digit
-`0`–`9` can be assigned; `7`–`9` are unassigned by default. For example,
+`0`–`9` can be assigned; `8`–`9` are unassigned by default. For example,
 `tasksamurai --agent-hotkey 7 --auto-hotkey 8` moves the tag toggles to `7` and
 `8`. To swap two actions, use `--agent-hotkey 5 --auto-hotkey 4`. Help reflects
 your assignments. Keys that conflict with other commands or each other are
@@ -81,7 +86,9 @@ description, sorted to the bottom of the list. Completed Taskwarrior rows
 show `✓`; completed Jira rows keep their issue key.
 A task that depends on another task which is not done yet is blocked:
 its row renders in italics (cursive) when the terminal advertises italic
-support, so waiting work reads at a glance next to actionable one.
+support, so waiting work reads at a glance next to actionable one. Press
+`7` to cycle a filter that lists only blocked tasks or hides them
+(off → only blocked → hidden → off).
 The current window shows up in the top status line as `completed: on (1d)`.
 All of these are also listed on the in-app help screen
 (`H`).
@@ -159,6 +166,7 @@ tasksamurai -- -excludetag +includetag
 - `--auto-hotkey <key>`: toggle the `+auto` / `-auto` filter (default: `5`)
 - `--jira-hotkey <key>`: cycle `tw` / `both` / `jira` source views (default: `6`)
 - `--track-hotkey <key>`: toggle the `+track` / `-track` filter (default: `3`)
+- `--blocked-hotkey <key>`: cycle the blocked-task filter `+BLOCKED` → `-BLOCKED` → off (default: `7`)
 - `--debug-log <path>`: path to debug log file for Taskwarrior commands
 - `--debug-dir <directory>`: directory for runtime debug output (goroutine dumps, profiles)
 - `--disco`: start Task Samurai in disco mode, changing the theme every time a task is modified

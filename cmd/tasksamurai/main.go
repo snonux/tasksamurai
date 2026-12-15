@@ -44,6 +44,7 @@ func main() {
 	flag.StringVar(&hotkeys.Auto, "auto-hotkey", hotkeys.Auto, "key used to toggle the +auto/-auto filter")
 	flag.StringVar(&hotkeys.Track, "track-hotkey", hotkeys.Track, "key used to toggle the +track/-track filter")
 	flag.StringVar(&hotkeys.Source, "jira-hotkey", hotkeys.Source, "key used to cycle Taskwarrior and Jira source views")
+	flag.StringVar(&hotkeys.Blocked, "blocked-hotkey", hotkeys.Blocked, "key used to cycle the blocked-task filter (+BLOCKED, -BLOCKED, off)")
 	disco := flag.Bool("disco", false, "enable disco mode")
 	ultra := flag.Bool("ultra", false, "start directly in ultra mode")
 	flag.Parse()
@@ -111,7 +112,7 @@ func main() {
 
 	if err := m.SetHotkeys(hotkeys); err != nil {
 		fmt.Fprintln(os.Stderr, "invalid hotkey configuration:", err)
-		fmt.Fprintln(os.Stderr, "using default hotkeys (0, 1, 2, 3, 4, 5, 6)")
+		fmt.Fprintln(os.Stderr, "using default hotkeys (0, 1, 2, 3, 4, 5, 6, 7)")
 	}
 	m.SetYouTubeBrowserCmd(*youtubeBrowserCmd)
 	m.SetDisco(*disco)

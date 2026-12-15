@@ -43,6 +43,10 @@ func TestJiraSourceCycleUsesCacheInBothViews(t *testing.T) {
 			m.SetUltra(ultra)
 			h := DefaultHotkeys()
 			h.Source = key
+			if key == "7" {
+				// 7 is the blocked-filter default; move it aside so Source can use it.
+				h.Blocked = "m"
+			}
 			if err := m.SetHotkeys(h); err != nil {
 				t.Fatal(err)
 			}

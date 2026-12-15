@@ -12,13 +12,13 @@ import (
 
 func TestHotkeysDefaultsAndRebinding(t *testing.T) {
 	var m Model
-	if got := m.configuredHotkeys(); got != (Hotkeys{"0", "1", "2", "4", "5", "3", "6"}) {
+	if got := m.configuredHotkeys(); got != (Hotkeys{"0", "1", "2", "4", "5", "3", "6", "7"}) {
 		t.Fatalf("defaults = %+v", got)
 	}
 	// Track gets a fixed unassigned key ("Q") so reassigning Agent to "3"
 	// does not collide with the track default.
 	for _, key := range "0123456789" {
-		h := Hotkeys{First: "M", Random: "P", RandomNoDue: "L", Agent: string(key), Auto: "Y", Track: "Q", Source: "!"}
+		h := Hotkeys{First: "M", Random: "P", RandomNoDue: "L", Agent: string(key), Auto: "Y", Track: "Q", Source: "!", Blocked: "m"}
 		if err := m.SetHotkeys(h); err != nil {
 			t.Fatalf("digit %c: %v", key, err)
 		}
@@ -48,10 +48,11 @@ func TestHotkeysInvalidConfigurationIsAtomic(t *testing.T) {
 		{Agent: "nonsense"}, {Auto: "ctrl+ab"}, {Auto: "\x01"}, {Agent: string([]byte{0xff})},
 		{Agent: "tab", Auto: "CTRL+I"}, {Auto: "CTRL+M"},
 		{Agent: "3"}, {Track: "q"}, {Track: "3", Auto: "3"},
+		{Blocked: "q"}, {Blocked: "4"}, {Blocked: "7", Agent: "7"},
 	} {
-		t.Run(strings.TrimSpace(h.First+h.Random+h.RandomNoDue+h.Agent+h.Auto+h.Track), func(t *testing.T) {
+		t.Run(strings.TrimSpace(h.First+h.Random+h.RandomNoDue+h.Agent+h.Auto+h.Track+h.Source+h.Blocked), func(t *testing.T) {
 			var m Model
-			if err := m.SetHotkeys(Hotkeys{First: "9", Agent: "7", Auto: "8"}); err != nil {
+			if err := m.SetHotkeys(Hotkeys{First: "9", Agent: "8"}); err != nil {
 				t.Fatal(err)
 			}
 			before := m.configuredHotkeys()
@@ -144,7 +145,7 @@ func TestReboundNavigationAndHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Hotkeys{First: "9", Random: "6", RandomNoDue: "7", Agent: "8", Auto: "3", Track: "5", Source: "0"}
+	h := Hotkeys{First: "9", Random: "6", RandomNoDue: "7", Agent: "8", Auto: "3", Track: "5", Source: "0", Blocked: "1"}
 	if err := m.SetHotkeys(h); err != nil {
 		t.Fatal(err)
 	}
@@ -168,12 +169,12 @@ func TestReboundNavigationAndHelp(t *testing.T) {
 		found := map[string]bool{}
 		for _, section := range sections {
 			for _, item := range section.Items {
-				if item.Desc == "toggle +agent/-agent filter" || item.Desc == "toggle +auto/-auto filter" || item.Desc == "toggle +track/-track filter" {
+				if item.Desc == "toggle +agent/-agent filter" || item.Desc == "toggle +auto/-auto filter" || item.Desc == "toggle +track/-track filter" || item.Desc == "cycle blocked filter: +BLOCKED → -BLOCKED → off" {
 					found[item.Key] = true
 				}
 			}
 		}
-		if !found["8"] || !found["3"] || !found["5"] {
+		if !found["8"] || !found["3"] || !found["5"] || !found["1"] {
 			t.Fatalf("help does not reflect rebound filters: %v", found)
 		}
 	}
@@ -259,11 +260,78 @@ func TestReboundRandomNoDueWithNoCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetHotkeys(Hotkeys{RandomNoDue: "7"}); err != nil {
+	if err := m.SetHotkeys(Hotkeys{RandomNoDue: "7", Blocked: "m"}); err != nil {
 		t.Fatal(err)
 	}
 	_, cmd := m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
 	if cmd != nil || m.statusMsg != "No tasks without due date to jump to" {
 		t.Fatalf("no-candidate jump: cmd=%v, status=%q", cmd != nil, m.statusMsg)
+	}
+}
+
+func TestBlockedFilterCycle(t *testing.T) {
+	in := []string{"project:home", "-BLOCKED", "or", "project:work"}
+	before := append([]string(nil), in...)
+	got := cycleBlockedFilter(in)
+	if want := []string{"project:home", "or", "project:work"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("off leg: got %v, want %v", got, want)
+	}
+	got = cycleBlockedFilter(got)
+	if want := []string{"project:home", "or", "project:work", "+BLOCKED"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("first leg: got %v, want %v", got, want)
+	}
+	got = cycleBlockedFilter(got)
+	if want := []string{"project:home", "or", "project:work", "-BLOCKED"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("second leg: got %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(in, before) {
+		t.Fatalf("cycle mutated input: %v", in)
+	}
+	if state := blockedFilterState(got); state != "-BLOCKED" {
+		t.Fatalf("state = %q, want -BLOCKED", state)
+	}
+	if state := blockedFilterState([]string{"project:home"}); state != "" {
+		t.Fatalf("state = %q, want empty", state)
+	}
+}
+
+func TestBlockedFilterHotkeyCycle(t *testing.T) {
+	for _, ultra := range []bool{false, true} {
+		fake := &countingExportTaskwarrior{fakeTaskwarrior: fakeTaskwarrior{
+			tasks: []task.Task{{ID: 1, UUID: "u1", Description: "work", Status: "pending"}},
+		}}
+		m, err := NewWithTaskwarrior([]string{"project:home"}, "firefox", fake)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.SetUltra(ultra)
+		if err := m.SetHotkeys(DefaultHotkeys()); err != nil {
+			t.Fatal(err)
+		}
+		for i, tc := range []struct {
+			wantFilters []string
+			wantStatus  string
+		}{
+			{[]string{"project:home", "+BLOCKED"}, "Showing blocked tasks only"},
+			{[]string{"project:home", "-BLOCKED"}, "Blocked tasks hidden"},
+			{[]string{"project:home"}, "Blocked filter off"},
+		} {
+			baseline := fake.exports
+			_, cmd := m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
+			if cmd == nil || fake.exports != baseline {
+				t.Fatal("toggle must schedule an asynchronous export")
+			}
+			if !reflect.DeepEqual(m.filters, tc.wantFilters) {
+				t.Fatalf("press %d: filters = %v, want %v", i+1, m.filters, tc.wantFilters)
+			}
+			if m.statusMsg != tc.wantStatus {
+				t.Fatalf("press %d: status = %q, want %q", i+1, m.statusMsg, tc.wantStatus)
+			}
+			drainCmds(t, &m, cmd)
+			last := fake.exportFilters[len(fake.exportFilters)-1]
+			if !reflect.DeepEqual(last, append(append([]string(nil), m.filters...), "status:pending")) {
+				t.Fatalf("export filters = %v; model = %v", last, m.filters)
+			}
+		}
 	}
 }

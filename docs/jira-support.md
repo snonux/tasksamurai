@@ -194,6 +194,10 @@ text is bounded to available width.
 `6` cycles tw→both→jira→tw and is configurable with `--jira-hotkey`; disabled
 Jira makes it a no-op. Default view comes from config (`both` fallback).
 
+The number-key tag toggles (`3`/`4`/`5`) and the blocked-task cycle (`7`,
+`--blocked-hotkey`) are Taskwarrior filters; they never alter the Jira query.
+`F` remains the only control that changes what Jira issues are fetched.
+
 `F` works in table/ultra with `(none)`, local filters in file order and saved
 cloud entries marked by origin. Cloud identity uses its ID, not name, allowing
 duplicate names. Typing matches rune subsequences across names and JQL with

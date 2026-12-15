@@ -2684,8 +2684,11 @@ func TestAgentFilterHotkeyCanBeRebound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if err := m.SetAgentFilterHotkey("7"); err != nil {
-		t.Fatalf("SetAgentFilterHotkey: %v", err)
+	h := DefaultHotkeys()
+	h.Agent = "7"
+	h.Blocked = "m" // 7 is the blocked-filter default; move it aside.
+	if err := m.SetHotkeys(h); err != nil {
+		t.Fatalf("SetHotkeys: %v", err)
 	}
 
 	mv, _ := (&m).Update(tea.KeyPressMsg{Code: '9', Text: "9"})

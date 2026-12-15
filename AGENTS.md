@@ -107,6 +107,8 @@ epochs distinguish A→B→A selection changes during writes.
 - Same-filter refresh failures retain last-good rows. A changed filter clears
   old rows, and late writes must not cancel the new filter's fetch.
 - `f` and tag toggles filter Taskwarrior. `F` selects Jira JQL; `6` cycles sources.
+  `7` cycles the Taskwarrior `+BLOCKED`/`-BLOCKED` virtual-tag filter
+  (off → only blocked → hidden → off); it never applies to Jira rows.
   The global `:` prompt and `+` remain Taskwarrior operations.
 - Keep credentials, Basic auth headers and raw token contents out of model/debug
   dumps and diagnostics. Token-file reads trim surrounding whitespace only.

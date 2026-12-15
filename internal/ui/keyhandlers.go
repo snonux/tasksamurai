@@ -203,6 +203,8 @@ func (m *Model) handleSharedKey(key string, mode keyBindingMode, handlers shared
 		handler = m.handleToggleAutoFilter
 	case hotkeys.Track:
 		handler = m.handleToggleTrackFilter
+	case hotkeys.Blocked:
+		handler = m.handleToggleBlockedFilter
 	case hotkeys.Source:
 		handler = m.handleCycleSourceView
 	case hotkeys.First:
